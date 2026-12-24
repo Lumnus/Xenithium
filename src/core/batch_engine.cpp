@@ -2029,6 +2029,10 @@ int64_t BatchEngine::pc_cut(const Req &r) const {
   if (!pc_on_ || r.params.prefix_mark < 0 || r.params.prefix_mark < cfg_.prefix_mark_min) return -1;
   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
   const int64_t mk = std::min<int64_t>(r.params.prefix_mark, TN - 1);
+  if (m_.prefill_min_rows() > 0) {  // the mark's aligned position with a whole call's rows after it
+    const int64_t c = std::min(mk, TN - pc_tail_rows());
+    return c >= al ? c / al * al : -1;
+  }
   const int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
   // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)
   if (cfg_.prefix_mark_last) {
@@ -2046,7 +2050,7 @@ int64_t BatchEngine::pc_head(const Req &r) const {
   if (!pc_on_ || !cfg_.prefix_mark_head || r.params.prefix_head < 0) return -1;
   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
   const int64_t h = r.params.prefix_head / al * al;
-  if (h <= 0 || h < cfg_.prefix_min_tokens || h > TN - al) return -1;
+  if (h <= 0 || h < cfg_.prefix_min_tokens || h > TN - pc_tail_rows()) return -1;
   if (const int64_t a = pc_cut(r); a >= 0 && h >= a) return -1;
   return h;
 }
@@ -2060,9 +2064,24 @@ bool BatchEngine::pc_inside(const Req &r) const {
   return cfg_.prefix_inside && m_.snap_inside() && !(r.params.prompt_logprobs >= 0 && !r.resumed);
 }
 
+int64_t BatchEngine::pc_tail_rows() const {
+  const int least = m_.prefill_min_rows();
+  return least > 0 ? least : std::max(1, m_.snap_align());
+}
+
 int BatchEngine::pf_call_rows(const Req &r) const {
   const int64_t p = static_cast<int64_t>(r.prefilled), TN = static_cast<int64_t>(r.prompt.size());
   const int64_t ch = std::max(1, m_.prefill_chunk()), al = std::max(1, m_.snap_align());
+  if (const int64_t least = m_.prefill_min_rows(); least > 0) {
+    int64_t n = std::min(ch, TN - p);
+    if (const int64_t rest = TN - p - n; rest > 0 && rest < least) n = (TN - p - least) / least * least;
+    // (every cut leaves `least` rows after it; one closer than that to the call's start ends no call)
+    if (!pc_inside(r))
+      for (const int64_t a : {pc_cut(r), r.share_cut})
+        if (a - p >= least) n = std::min(n, a - p);
+    if (const int64_t h = pc_head(r); h - p >= least) n = std::min(n, h - p);
+    return static_cast<int>(std::max<int64_t>(n, 1));
+  }
   int64_t t = TN;  // the next boundary every run has
   // a cut the model snapshots inside a call ends no call
   if (const int64_t a = pc_cut(r); a > p && !pc_inside(r)) t = std::min(t, a);
@@ -2199,7 +2218,31 @@ bool BatchEngine::pc_reserved(int slot, size_t k, int current) const {
   return n > 0 && k == n - 1;
 }
 
+// With prefill_min_rows nearly every prompt leaves a mark in its own text, and pc_free_one's rule (the plain snapshots of
+// the least recently used slot first) would trade the call-end snapshots that other prompts share for them. The slot that
+// holds the most (the asking one with its new snapshot counted; ties: the least recently used) thins out by pc_victim
+// instead, so every slot keeps its newest state, its last two marks and a spread below them.
+bool BatchEngine::pc_free_balanced(int current) {
+  int victim = -1;
+  size_t most = 0;
+  for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+    const SlotCache &c = pc_[static_cast<size_t>(s)];
+    if (c.snaps.empty() || pc_reserved(s, pc_victim(c), current)) continue;
+    const size_t n = c.snaps.size() + (s == current ? 1 : 0);
+    if (n > most || (n == most && c.tick < pc_[static_cast<size_t>(victim)].tick)) most = n, victim = s;
+  }
+  if (victim < 0) return false;
+  SlotCache &c = pc_[static_cast<size_t>(victim)];
+  const size_t k = pc_victim(c);
+  m_.snap_free(c.snaps[k].id);
+  c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
+  --pc_count_;
+  if (c.snaps.empty() && c.live < 0 && !busy(victim)) pc_evict(victim);
+  return true;
+}
+
 bool BatchEngine::pc_free_one(int current, bool mark) {
+  if (m_.prefill_min_rows() > 0) return pc_free_balanced(current);
   // a full store gives up a plain (unmarked) snapshot first: of the least recently used slot (the asking slot last), not
   // a slot's newest unless no other is left. A plain snapshot never displaces a marked one (the next turns' resume points)
   {
@@ -2348,7 +2391,8 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
   PcCand best;
   const bool strict = m_.prefix_strict();
   const int64_t TN = static_cast<int64_t>(T.size());
-  const int64_t al = std::max(1, m_.snap_align()), chunk = std::max(1, m_.prefill_chunk());
+  const int64_t al = pc_tail_rows(), chunk = std::max(1, m_.prefill_chunk());
+  const bool own_last = m_.prefill_min_rows() <= 0;  // a cold prefill's short last call may start at R
   for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
     const SlotCache &c = pc_[static_cast<size_t>(s)];
     const Req *b = busy(s);
@@ -2358,7 +2402,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
     // the cold run's last call does not start at R
     auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
-    auto usable = [&](int64_t R) { return continues(R) && (TN - R >= al || R == (TN - 1) / chunk * chunk); };
+    auto usable = [&](int64_t R) { return continues(R) && (TN - R >= al || (own_last && R == (TN - 1) / chunk * chunk)); };
     // prefix_live gives up a cold prefill's numerics for the live state already (its rows past the prompt came from
     // decode steps), so it continues a prompt however few rows follow it; refusing a short follow-up turn re-reads
     // it from an older snapshot, or from position 0 once a full store has given the slot's snapshots up
@@ -2390,15 +2434,16 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
   cut = -1;
   if (!pc_on_ || !cfg_.prefix_share) return nullptr;
   const int64_t TN = static_cast<int64_t>(T.size()), al = std::max(1, m_.snap_align());
+  const int64_t tail = pc_tail_rows();
   const int64_t gain = std::max(1, cfg_.prefix_min_tokens), strict = m_.prefix_strict() ? 1 : 0;
   Req *lead = nullptr;
   for (const auto &up : active_) {
     Req &b = *up;
     const int64_t TB = static_cast<int64_t>(b.prompt.size()), pb = static_cast<int64_t>(b.prefilled);
     if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
-    if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
+    if (std::min(TN, TB) - tail - pb < gain) continue;  // nothing to gain whatever they share
     const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out);
-    const int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
+    const int64_t c = std::min({L - strict, TN - tail, TB - tail}) / al * al;
     if (c < cfg_.prefix_min_tokens || c - pb < gain) continue;
     if (c > cut) lead = &b, cut = c;
   }
@@ -2869,7 +2914,7 @@ void BatchEngine::loop() {
         // (the prefix cache keeps the useful ones); a mark when the call ends at the request's cut (pc_cut) or ends its
         // prompt
         if (const int64_t e = static_cast<int64_t>(r.prefilled), al = std::max(1, m_.snap_align());
-            pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0)
+            pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0 && n >= m_.prefill_min_rows())  // (a shorter one: a whole short prompt)
           pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) || e == pc_head(r) ||
                                      (cfg_.prefix_mark_last && e == (static_cast<int64_t>(r.prompt.size()) - 1) / al * al));
         // prompt tokens counted once (a recompute after a preemption is not new prompt input)
@@ -3038,9 +3083,13 @@ void BatchEngine::loop() {
           const int64_t p = static_cast<int64_t>(q.prefilled);
           // a call ends where a waiting request continues from (pc_leader), and at the request's cut, unless the model
           // snapshots inside a call (below)
-          if (const int64_t h = q.share_cut; h > p && h < p + n && !pc_inside(q)) n = static_cast<int>(h - p);
-          if (const int64_t a = pc_cut(q); a > p && a < p + n && !pc_inside(q)) n = static_cast<int>(a - p);
-          if (const int64_t hc = pc_head(q); hc > p && hc < p + n) n = static_cast<int>(hc - p);
+          const int64_t min_rows = m_.prefill_min_rows(), least = std::max<int64_t>(min_rows, 1);
+          if (const int64_t h = q.share_cut; h - p >= least && h < p + n && !pc_inside(q)) n = static_cast<int>(h - p);
+          if (const int64_t a = pc_cut(q); a - p >= least && a < p + n && !pc_inside(q)) n = static_cast<int>(a - p);
+          if (const int64_t hc = pc_head(q); hc - p >= least && hc < p + n) n = static_cast<int>(hc - p);
+          // no rest under prefill_min_rows, as in pf_call_rows (the cuts leave that many)
+          if (const int64_t rem = static_cast<int64_t>(q.prompt.size()) - p; min_rows > 0 && rem > n && rem - n < min_rows)
+            n = static_cast<int>(std::max<int64_t>((rem - min_rows) / min_rows * min_rows, 1));
         }
         return n;
         };

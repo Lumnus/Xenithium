@@ -660,8 +660,41 @@ class FakeModel final : public core::StepModel {
   static constexpr uint64_t kSnapHostBytes = 3 << 20;
   std::optional<uint64_t> snap_host_bytes() const override { return kSnapHostBytes; }
   int budget_align = 0;
-  int prefill_budget_align() const override { return budget_align ? budget_align : snap_align(); }
+  int prefill_budget_align() const override { return budget_align ? budget_align : core::StepModel::prefill_budget_align(); }
   int snap_align() const override { return align; }
+  // StepModel::prefill_min_rows: a later call of fewer rows, or one off its multiples, is an error
+  int min_rows = 0;
+  int prefill_min_rows() const override { return min_rows; }
+  // Snapshots from inside a call (inside = true): snap_arm's position must lie strictly inside the slot's next call, at
+  // a multiple of align
+  bool inside = false;
+  int arm_slot_ = -1, taken_inside = 0;
+  int64_t arm_pos_ = -1;
+  FSnap capt_;
+  bool snap_inside() const override { return inside; }
+  void snap_arm(int s, int64_t pos) override { arm_slot_ = s, arm_pos_ = pos; }
+  void capture_inside(int s, size_t p0) {  // from prefill(), its rows appended
+    capt_ = {};
+    if (arm_slot_ != s) return;
+    const auto &h = hist_.at(static_cast<size_t>(s));
+    if (arm_pos_ % align != 0 || arm_pos_ <= static_cast<int64_t>(p0) || arm_pos_ >= static_cast<int64_t>(h.size())) ++snap_errors, ++errors;
+    else capt_ = {s, {h.begin(), h.begin() + static_cast<std::ptrdiff_t>(arm_pos_)}, true, tier_of(s)};
+    arm_slot_ = -1;
+  }
+  int snap_take() override {
+    if (!capt_.used) return -2;
+    int used = 0, id = -1;
+    for (size_t i = 0; i < fsnaps.size(); ++i) {
+      used += fsnaps[i].used;
+      if (!fsnaps[i].used && id < 0) id = static_cast<int>(i);
+    }
+    if (used >= snap_cap) return -1;
+    if (id < 0) fsnaps.emplace_back(), id = static_cast<int>(fsnaps.size()) - 1;
+    fsnaps[static_cast<size_t>(id)] = capt_;
+    capt_ = {};
+    ++saves, ++taken_inside;
+    return id;
+  }
   int snap_save(int s) override {
     if (hist_.at(static_cast<size_t>(s)).size() % static_cast<size_t>(align) != 0) ++snap_errors, ++errors;
     int used = 0, id = -1;
@@ -808,7 +841,7 @@ class FakeModel final : public core::StepModel {
     shared_pages_.resize(hist_.size(), 0);
     shared_pages_[static_cast<size_t>(s)] = 0;
   }
-  int max_held = 0, kv_misses = 0;
+  int max_held = 0, kv_misses = 0, short_calls = 0;
   // KV lending (qwen38-like): lend_keep > 0 = a slot holding more than lend_keep tokens keeps lent experts
   // out; a reservation lends experts back when the pool's held tokens would pass lend_limit; idle_work counts calls.
   int64_t lend_keep = 0, lend_limit = 0;
@@ -834,12 +867,15 @@ class FakeModel final : public core::StepModel {
     if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s) || in_pend_) ++errors;
     encode_inside(t, n, next);
     auto &h = hist_[static_cast<size_t>(s)];
+    const size_t p0 = h.size();
+    if (min_rows > 0 && p0 > 0 && (n < min_rows || p0 % static_cast<size_t>(std::min(align, min_rows)) != 0)) ++errors, ++short_calls;
     check_resume(s, t[0]);
     for (int j = 0; j < n; ++j) {
       write_row(s, h.size() + static_cast<size_t>(j), t[j]);
       write_drow(s, h.size() + static_cast<size_t>(j), j + 1 < n ? t[j + 1] : next);
     }
     h.insert(h.end(), t, t + n);
+    if (inside) capture_inside(s, p0);
     if (static_cast<int64_t>(h.size()) > cap_) ++errors;
     kv_check(s, h.size());
     tier_check(s, h.size());
@@ -6918,10 +6954,11 @@ void test_prefix_head() {
   const auto ta = prompt_of(6, 40), tb = prompt_of(7, 40);
   a.insert(a.end(), ta.begin(), ta.end());
   b.insert(b.end(), tb.begin(), tb.end());
-  auto run = [&](bool on, const std::vector<std::vector<int32_t>> &prs, std::vector<std::vector<int32_t>> &out, uint64_t &hits, int &errs) {
+  auto run = [&](bool on, const std::vector<std::vector<int32_t>> &prs, std::vector<std::vector<int32_t>> &out, uint64_t &hits, int &errs, int min_rows = 0) {
     FakeModel fm(2, 1024, 1024, kVocab);  // one prefill call per prompt, as the real model's 4096-row chunks give
     fm.snap_cap = 16;
     fm.align = 8;
+    fm.min_rows = min_rows, fm.inside = min_rows > 0;
     core::BatchConfig bc;
     bc.eos_ids = {0};
     bc.log_interval_s = 0;
@@ -6961,6 +6998,11 @@ void test_prefix_head() {
                                        " tokens), from nothing without it (" + std::to_string(h_off) + ")");
   expect(on.size() == 2 && off.size() == 2 && on == off && on[0] == alone_a[0] && on[1] == alone_b[0],
          "prefix head: outputs are the same with and without the mark and as each prompt alone");
+  std::vector<std::vector<int32_t>> least;  // calls of 16 rows or more, the reply cut taken inside a call
+  uint64_t h_least = 0;
+  int e_least = 0;
+  expect(run(true, {a, b}, least, h_least, e_least, 16) && e_least == 0 && h_least >= 40 && least == on,
+         "prefix head: with a least call size too (" + std::to_string(h_least) + " tokens continued)");
 }
 
 // Two chats with one system prompt take turns. Continuing from the shared head's snapshot must not cost the other chat
@@ -7197,6 +7239,8 @@ struct PcRun {
 struct PcPolicy {
   bool last = false, reserve = false;
   bool fork = false;  // prefix_fork_unshared, on a fake whose forks share the pages below the snapshot
+  int min_rows = 0;     // StepModel::prefill_min_rows
+  bool inside = false;  // StepModel::snap_inside
 };
 
 PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, bool sampled, int turns = 6, int extra = 0, int sessions = 3, int align = 1, bool live = false,
@@ -7208,6 +7252,7 @@ PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, boo
   fm.depth = depth;
   fm.snap_cap = snap_cap;
   fm.fork_shares = pol.fork;
+  fm.min_rows = pol.min_rows, fm.inside = pol.inside;
   core::BatchConfig bc;
   bc.eos_ids = {0};
   bc.log_interval_s = 0;
@@ -7318,6 +7363,13 @@ void test_prefix_cache() {
       {"3 slots, tight pool, forks reserve unshared pages", 3, 64, 0, 64, false, 6, 0, false, 8, false, {false, false, true}},
       {"3 slots, tight pool, forks reserve unshared pages, drafter", 3, 64, 3, 64, false, 6, 0, false, 8, false, {false, false, true}},
       {"3 slots, long outputs on a tight pool, forks reserve unshared pages, all switches", 3, 100, 0, 6, false, 3, 150, true, 8, false, {true, true, true}},
+      // one route for every call size: snapshots at multiples of 4 / 8 under 16-row calls of 4 rows or more, cuts inside calls
+      {"3 slots, multiples of 4, calls of 4+ rows, cuts inside calls, drafter", 3, 0, 3, 64, false, 6, 0, false, 4, false, {true, true, false, 4, true}},
+      {"3 slots, multiples of 8, calls of 4+ rows, cuts inside calls, store of 4, drafter", 3, 0, 3, 4, false, 6, 0, false, 8, false, {true, true, false, 4, true}},
+      {"3 slots, multiples of 4, calls of 4+ rows, cuts end calls", 3, 0, 0, 64, false, 6, 0, false, 4, false, {true, true, false, 4, false}},
+      {"3 slots, multiples of 4, calls of 8+ rows, cuts inside calls, drafter", 3, 0, 3, 64, false, 6, 0, false, 4, false, {true, true, false, 8, true}},
+      {"3 slots, multiples of 4, calls of 8+ rows, cuts end calls", 3, 0, 0, 64, false, 6, 0, false, 4, false, {true, true, false, 8, false}},
+      {"3 slots, multiples of 4, calls of 4+ rows, long outputs on a tight pool, drafter", 3, 100, 3, 64, false, 3, 150, true, 4, false, {true, true, false, 4, true}},
       {"2 slots, fixed KV, plain", 2, 0, 0, 64, false},
       {"2 slots, fixed KV, plain, live resumes", 2, 0, 0, 64, false, 6, 0, false, 1, true},
       {"2 slots, fixed KV, drafter", 2, 0, 3, 64, false},
@@ -7824,6 +7876,89 @@ void test_prefix_policy() {
     expect(sum(off.hit) < sum(off.ideal_al), tag + "today's policy re-prefills tokens a never-evicted history holds (" + std::to_string(sum(off.hit)) + " of " +
                                                   std::to_string(sum(off.ideal_al)) + " continued)");
     expect(on.hit == on.ideal_al, tag + "mark at the last call start + slot reserve: every turn continues from its furthest aligned snapshot");
+  }
+}
+
+// The snapshot store at served sizes: eight parked agent sessions of 100K-400K tokens taking turns (a few hundred new
+// tokens each), sub-agents that share a 30K prefix, 4,096-row calls and a store of 48. Finer alignment must continue
+// further, take about one snapshot per turn and lose no prefix a coarser store kept.
+struct StoreRun {
+  uint64_t computed = 0, cold = 0, forks = 0, held = 0;
+  int64_t worst = 0;  // the most rows one agent turn computed
+  int saves = 0, errors = 0;
+  bool ok = true;
+  std::map<uint64_t, std::vector<int32_t>> toks;
+};
+
+StoreRun store_run(int align, int min_rows) {
+  constexpr int kChunk = 4096, kAgents = 7, kTurns = 24;
+  StoreRun res;
+  FakeModel fm(8, 1 << 19, kChunk, kVocab);
+  fm.rows_max = 8;  // (the engine takes no more slots than a step has rows)
+  fm.align = align, fm.min_rows = min_rows, fm.inside = true;
+  fm.depth = 3, fm.snap_cap = 48, fm.live_ok = false;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefix_mark_last = bc.prefix_slot_reserve = true;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  const std::vector<int32_t> gen{5, 6, 7};
+  std::vector<std::vector<int32_t>> agent;
+  for (int s = 0; s < kAgents; ++s) agent.push_back(prompt_of(40 + s, 100000 + 50000 * s + 311 * s));
+  const auto sub = prompt_of(77, 30000);
+  uint64_t id = 0;
+  auto ask = [&](std::vector<int32_t> p) {
+    const auto mark = static_cast<int32_t>(p.size());
+    p.insert(p.end(), gen.begin(), gen.end());
+    core::SamplingParams sp;
+    sp.temperature = 0, sp.ignore_eos = true, sp.max_tokens = 4, sp.prefix_mark = mark;
+    const auto st = e.stats();
+    e.submit(++id, p, sp);
+    res.ok = res.ok && c.wait(id, 60);
+    const auto s2 = e.stats();
+    const auto rows = static_cast<int64_t>((s2.prefix_queries - st.prefix_queries) - (s2.prefix_hits - st.prefix_hits));
+    res.computed += static_cast<uint64_t>(rows);
+    res.cold += s2.prefix_hits == st.prefix_hits;
+    return rows;
+  };
+  for (int t = 0; t < kTurns && res.ok; ++t) {
+    for (int s = 0; s < kAgents && res.ok; ++s) {
+      auto &p = agent[static_cast<size_t>(s)];
+      const int64_t rows = ask(p);
+      if (t > 0) res.worst = std::max(res.worst, rows);
+      const auto add = prompt_of(3000 + 31 * s + t, 300 + (s * 577 + t * 331) % 1400);  // the reply rendered back + new input
+      p.insert(p.end(), add.begin(), add.end());
+    }
+    auto q = sub;
+    const auto own = prompt_of(9000 + t, 500 + 137 * (t % 9));
+    q.insert(q.end(), own.begin(), own.end());
+    ask(q);
+  }
+  e.stop();
+  const auto st = e.stats();
+  res.forks = st.prefix_forks, res.held = st.prefix_snapshots;
+  res.saves = fm.saves, res.errors = fm.errors, res.toks = c.toks;
+  return res;
+}
+
+void test_resume_align_store() {
+  const StoreRun coarse = store_run(4096, 0);
+  expect(coarse.ok && coarse.errors == 0, "snapshot store, snapshots at multiples of 4,096: no model misuse");
+  std::printf("snapshot store (7 agents of 100K-400K, sub-agents on a 30K prefix, 24 rounds, store of 48):\n");
+  auto row = [](int al, const StoreRun &r) {
+    std::printf("  align %4d: %8llu rows computed, %2llu cold, an agent's worst turn %6lld rows, %4d snapshots taken (%.2f per request), %2llu held\n", al,
+                static_cast<unsigned long long>(r.computed), static_cast<unsigned long long>(r.cold), static_cast<long long>(r.worst), r.saves, r.saves / 192.0,
+                static_cast<unsigned long long>(r.held));
+  };
+  row(4096, coarse);
+  for (const int al : {2048, 1024, 512, 256, 64}) {
+    const StoreRun f = store_run(al, 128);
+    row(al, f);
+    expect(f.ok && f.errors == 0 && f.toks == coarse.toks, "snapshot store, multiples of " + std::to_string(al) + ": the same replies, no model misuse");
+    expect(f.computed < coarse.computed && f.cold <= coarse.cold && f.worst <= coarse.worst && f.held <= 48,
+           "snapshot store, multiples of " + std::to_string(al) + ": fewer rows, no more cold prefills, no worse turn than at 4,096");
   }
 }
 
@@ -9251,6 +9386,7 @@ int main() {
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
+  test_resume_align_store();
   test_prefix_head();
   test_prefix_head_two_chats();
   test_prefill_fit();

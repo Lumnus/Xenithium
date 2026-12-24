@@ -224,7 +224,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   kernels::w4a16_pf_set_onednn(onednn_min_n);
   // the route's row threshold (default 1,024; lower = more calls on oneDNN's rounding, a numerics change, meant for the
   // layouts kept by KV lending: --kv-lend)
-  kernels::w4a16_pf_set_onednn_rows(o.prefill_gemm_rows);
+  // resume_align: every prefill call on one route
+  mo.resume_align = o.pf_resume_align;
+  kernels::w4a16_pf_set_onednn_rows(o.pf_resume_align > 0 ? std::min(o.prefill_gemm_rows, kPfResumeRows) : o.prefill_gemm_rows);
   // the prefill attention's last wave split over the context (the call's W mod C work-groups as merged units)
   kernels::gqa_attn_fa_set_tail(o.attn_tail);  // 0 / 1 / 2 (2 = short calls split too)
   kernels::gqa_decode_fa_set(o.attn_dec_fa != 0);

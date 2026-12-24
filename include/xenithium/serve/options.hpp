@@ -180,6 +180,7 @@ struct Options {
   // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
+  int pf_resume_align = 0;  // muse_glimmer: snapshots at multiples of this many tokens (ModelOptions::resume_align); 0 = the prefill chunk
   int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
   int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
   std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict

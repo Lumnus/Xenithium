@@ -216,6 +216,7 @@ class StepModelAdapter final : public core::StepModel {
   // continuation starts at a chunk boundary and runs the cold read's own calls (measured: cached == cold, logprobs bit
   // for bit, round 101).
   int snap_align() const override { return m_.call_align(); }
+  int prefill_min_rows() const override { return m_.call_min_rows(); }  // ModelOptions::resume_align
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override {
