@@ -907,7 +907,7 @@ class Model {
   void pf_tail_many(double split_ms);  // the end of a call of several sequences (pf_step)
   // rms_norm over the chunk's rows on card c: with a pending split sum (pend) the card's own rows of `add` first, then
   // proj(lo, hi) of them (the consumer's first GEMM in row parts), the wait for the peer's rows, then the rest likewise
-  //. Without pend proj is not called (the consumer projects every row itself).
+  //. Without pend every row is normed first, then proj runs over the same row parts (a call's later part: pf_step).
   // codes_only: xn's only readers are W4A8 GEMMs (the norm writes its codes, not its bf16 values; pf_codes_only)
   // mode (with pend; the sum finished as SplitRows::owner, nothing copied back): owner = the card norms its own rows only
   // and shares their codes (the peer's arrive the same way; needs codes_only), so the residual's peer rows go stale on

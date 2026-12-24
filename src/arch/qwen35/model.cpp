@@ -2952,6 +2952,12 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
   else k::w4a16_pf_a8_input_clear(q);
   if (!pend || !add) {
     norm(0, m, add);
+    if (proj) {  // (a part's first layer: every row is here)
+      const k::RowRange own = k::pair_split_owner_rows(cd.pf_split, c, m);
+      if (own.rows() > 0) proj(own.lo, own.hi);
+      if (own.lo > 0) proj(0, own.lo);
+      if (own.hi < m) proj(own.hi, m);
+    }
     return;
   }
   // add's own rows are this card's sum (in order on q); the peer's arrive by its back copy (pair_split_wait), or with
@@ -3528,7 +3534,11 @@ bool Model::pf_step(int layers) {
     const uint32_t pend_in = l > 0 ? pend_seq_ : 0;
     const PfNorm in_mode = pend_in ? mode_of(in_owner(l), stale) : PfNorm::both;
     if (!pend_in && stale) throw std::logic_error("qwen35 model: a stale residual without a pending sum to restore it");
-    const bool pre_in = pend_in != 0 && rows_mode && (!full || !opt_.prefill_attn_slices);
+    // A later part of a call starts with that sum drained: its first GEMM still runs in the two cards' rows, as inside a
+    // whole call. The GEMMs' route follows the rows of each one (w4a16_pf_set_onednn_rows), so one over every row gives a
+    // part other bits where only the whole call reaches the threshold. (Profiled whole calls drain every sum themselves.)
+    const bool part_in = l == l0 && l > 0 && defer && !pr;
+    const bool pre_in = (pend_in != 0 || part_in) && rows_mode && (!full || !opt_.prefill_attn_slices);
     for (size_t c = 0; c < C; ++c) {
       Card &cd = *cards_[c];
       auto &q = fab_.compute(c);
