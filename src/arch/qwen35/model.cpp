@@ -1744,6 +1744,8 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
       h += sb + wb;
     }
     if (dflash_) {
+      // without a GDN layer nothing on q has waited yet for the staging buffer (its last user; a restore: the host copy)
+      if (gdn_.layers.empty()) q.ext_oneapi_submit_barrier({dep});
       dflash_->ring_copy(static_cast<int>(c), q, slot, h, save);
       last = q.ext_oneapi_submit_barrier();
       h += dflash_->ring_slot_bytes(static_cast<int>(c));
