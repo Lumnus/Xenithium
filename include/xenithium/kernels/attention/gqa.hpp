@@ -364,6 +364,7 @@ struct GqaRowsScratch {
   gqa_bf16 *attn = nullptr;  // [rows_max][hq x 256]
   float *partial = nullptr;  // [rows_max][hidden]
   bool qkv_ready = false;    // y already holds x's q|k|v projection (the caller ran it in row parts)
+  bool prep_ready = false;   // the caller also ran every row's prep (gqa_prep_rows)
   bool o_later = false;  // gqa_rows stops with the attention rows in attn; the caller runs gqa_rows_o
   // kGqaAttnSdpa only (gqa_sdpa_scratch_bytes): one kv head's context as contiguous f16 K | V [2][sdpa_tokens][256]
   // (gathered from the pages per call), q and o in f16 [rows_max][hq][256]
@@ -379,7 +380,8 @@ struct GqaRowsScratch {
 // kGqaAttnFa (3, default) gqa_attn_fa, (the staging, one item per (head, 8 rows) with all of o:
 //                  the same bits as kGqaAttnStaged with p_lo).
 // send (wire->split only): null, or the peer's rows of the o projection first and their copy sent on the side
-// queue beside the own rows (as gdn_rows does); the event of the copy is returned in GqaEvents::send.
+// queue beside the own rows (as gdn_rows does); the event of the copy is returned in GqaEvents::send. arch muse_glimmer
+// on the fa body: the attention runs in the same order, so the peer's rows leave before the card attends its own.
 // kGqaAttnSdpa (4) gqa_attn_sdpa (oneDNN's fused GQA attention in f16; head_dim 256 with the gate only; needs
 //                  the sdpa_* scratch).
 // rows_per_group: the staged / fa body's row block (0 = its default). p_lo: the fa body's P as hi + lo bf16 (true, the
@@ -398,6 +400,11 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const gqa_bf16 *x, 
 // offset, the other scratch shared: the calls run in order on the queue) and this once over all rows.
 GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
                      gqa_bf16 *out);
+// gqa_rows' prep (q / k norms, rope, the K / V cache writes) of rows [lo, hi) alone, lo % 4 == 0, from their q|k|v
+// projection in sc.y; pos4 as gqa_rows' (the whole call's). Row by row, so any cut gives the same bits: a caller that
+// projects a call in row parts preps each part behind it, and sets sc.prep_ready once every row is done.
+sycl::event gqa_prep_rows(sycl::queue &q, const GqaShape &s, int lo, int hi, const GqaWeights &w, const GqaCache &c, const gqa_bf16 *rope,
+                          const int32_t *pos4, const GqaRowsScratch &sc);
 // The q / k / v deltas of w.lora for m rows of x (the layer's input, bf16 [m][hidden]) into y, the fp32 q|k|v projection
 // of those rows (row stride w.qkv_n()): for a caller that ran the projection itself. Returns the last launch's event
 // (the default event when the layer has none).

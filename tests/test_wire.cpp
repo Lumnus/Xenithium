@@ -25,6 +25,11 @@ namespace k = xenithium::kernels;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 static int g_checks = 0, g_fail = 0;
+// the pieces of the peer's rows: from 2,048 rows two, on a multiple of 64 rows, none under the library GEMMs' row threshold
+static_assert(k::pair_split_send_pieces(2047, 256) == 1 && k::pair_split_send_pieces(2048, 1024) == 2 && k::pair_split_send_pieces(2048, 2048) == 1);
+static_assert(k::pair_split_send_piece_rows({8, 2059}, 0, 2).hi == 1032 && k::pair_split_send_piece_rows({8, 2059}, 1, 2).lo == 1032 &&
+              k::pair_split_send_piece_rows({8, 2059}, 1, 2).hi == 2059);
+
 static void expect(bool ok, const std::string &what) {
   ++g_checks;
   if (!ok) ++g_fail;
@@ -727,7 +732,7 @@ static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
   for (const Mode md : {Mode{false, false, "fp32"}, Mode{true, false, "bf16"}, Mode{false, true, "fp32 + add"}})
     for (const int n : {2560, 1152})
       for (const int rows : {24, 61, 256, 1031})
-        for (const int path : {0, 1, 2}) {  // pair_split_rows; send + finish + wait; send + finish (owner) + share + wait
+        for (const int path : {0, 1, 2, 3}) {  // pair_split_rows; send + finish + wait; send + finish (owner) + share + wait; send in pieces + finish + wait
           if (md.b16 && n % 256) continue;  // the bf16 wire takes n % 256 == 0
           constexpr uint16_t kPoison = 0x7fc1;  // what the rows no copy may touch hold before an owner-only sum
           size_t off_host = 0, off_halves = 0, cards_differ = 0, touched = 0;
@@ -759,8 +764,13 @@ static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
               }
               if (path == 0) {
                 k::pair_split_rows(qs, rows, n, pp, oo, ss, seq[v], md.add ? ad : nullptr);
-              } else if (path == 1) {
-                for (int c = 0; c < kC; ++c) k::pair_split_send(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v]);
+              } else if (path == 1 || path == 3) {
+                for (int c = 0; c < kC; ++c) {
+                  if (path == 1) k::pair_split_send(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v]);
+                  const k::RowRange peer = k::pair_split_owner_rows(ss[c], 1 - c, rows);
+                  for (int i = 0; path == 3 && i < 3; ++i)
+                    k::pair_split_send_piece(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v], {peer.lo + peer.rows() * i / 3, peer.lo + peer.rows() * (i + 1) / 3});
+                }
                 k::pair_split_finish(qs, sd, rows, n, pp, oo, ss, seq[v], md.add ? ad : nullptr, k::SplitRows::deferred);
                 for (int c = 0; c < kC; ++c) k::pair_split_wait(*qs[c], ss[c], seq[v]);
               } else {
@@ -804,7 +814,7 @@ static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
           }
           uint32_t e[kC];
           for (int c = 0; c < kC; ++c) f.compute(c).memcpy(&e[c], err[c], 4).wait();
-          static const char *const kPaths[] = {"pair_split_rows", "send + finish + wait, side queues", "send + finish (owner rows) + share + wait"};
+          static const char *const kPaths[] = {"pair_split_rows", "send + finish + wait, side queues", "send + finish (owner rows) + share + wait", "send in 3 pieces + finish + wait"};
           expect(off_host == 0 && off_halves == 0 && cards_differ == 0 && touched == 0 && e[0] == 0 && e[1] == 0,
                  std::string("pair split by card, ") + md.name + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " + kPaths[path] + ", " +
                      std::to_string(kSplits) + " divisions x " + std::to_string(kCalls) + " calls: every division == the halves == the host, both cards alike" +
