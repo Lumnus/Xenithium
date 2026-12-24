@@ -1316,7 +1316,7 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   // pages: the dense body, bit for bit)
   const GqaPageSets *page_sets = nullptr;
   if (select.pages > 0 && (pos0 + m + kPage - 1) / kPage > select.pages) {
-    gqa_select_rows(q, s, m, pos0, gqa_attn_fa_rows(s, rows_per_group), c, sc.q, select, sc.sel);
+    gqa_select_rows(q, s, m, pos0, s.muse ? kGqaMuseSelRows : gqa_attn_fa_rows(s, rows_per_group), c, sc.q, select, sc.sel);
     page_sets = &sc.sel;
   }
   if (attn == kGqaAttnSdpa) e.attn = e.merge = gqa_attn_sdpa(q, s, m, pos0, c, sc.y, ldy, sc.q, sc.attn, sc);

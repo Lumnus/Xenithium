@@ -109,7 +109,8 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   static_assert(!SKIP || (TRAINED && QK==1 && QB==40));
   static_assert(!TRAINED || (KV == QsaKv::i8v4 && !FL && !SEL && D == 256 && G == 6));
   static_assert(D == 256 || D == 128, "head_dim 256 (gated) or 128");
-  static_assert(!SEL || (D == 256 && !FL), "page sets: head_dim 256, no window / ring");
+  static_assert(!SEL || (D == 256 && !FL) || (FL && G == 16 && D == 128 && KV == QsaKv::i8 && QK == 1 && !LO && QB == kGqaMuseSelRows),
+                "page sets: head_dim 256 without window / ring, or Muse's int8-fast body on its full layers");
   constexpr int kD = D;
   constexpr bool kGate = D == 256 || G == 16;         // qwen35's gate (256); Muse's gate at head_dim 128 (G 16)
   constexpr int kDc = kD / 16;                        // 16-dim chunks per head
@@ -809,6 +810,13 @@ int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
 sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group, bool p_lo, int qk, const gqa_bf16 *sinks, const GqaPageSets *page_sets) {
   if (c.slot_pages) throw std::invalid_argument("gqa_attn_fa: one slot (page table without slot stride)");
+  if (page_sets && s.head_dim == 128) {  // arch muse_glimmer's full layers, in blocks of kGqaMuseSelRows rows
+    if (s.grp() != 16 || !s.muse || s.window > 0 || sinks || c.ring_pages > 0 || s.kv != QsaKv::i8 || qk != 1 || p_lo)
+      throw std::invalid_argument("gqa_attn_fa: Muse's page sets run on its full layers (no window / ring) on the int8 KV with int8 q.k and P hi only");
+    if (!page_sets->valid() || (m + kGqaMuseSelRows - 1) / kGqaMuseSelRows > page_sets->blocks)
+      throw std::invalid_argument("gqa_attn_fa: the page sets hold fewer row blocks than the call has");
+    return attn_fa<QsaKv::i8, 16, kGqaMuseSelRows, false, 1, 128, true, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, {}, page_sets);
+  }
   if (page_sets) {
     if (s.head_dim != 256 || s.grp() != 6 || s.window > 0 || sinks || c.ring_pages > 0)
       throw std::invalid_argument("gqa_attn_fa: page sets are built for 6 q heads per kv head at head_dim 256 (no window / ring / sinks)");

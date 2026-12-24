@@ -94,6 +94,7 @@ xenithium_sycl(xenithium-xrv-qsa-trained-score)
 target_link_libraries(xenithium-xrv-qsa-trained-score PRIVATE xenithium_kernels)
 xenithium_test(gqa GPU LIBS xenithium_kernels)
 xenithium_test(tqsa-accept GPU LIBS xenithium_kernels)  # XEN_ACCEPT_BATCH: batched == per-segment accept, byte for byte
+xenithium_test(gqa-muse-select GPU TIMEOUT 600 LIBS xenithium_kernels)  # page-selected prefill at 16 q heads per kv head: bounds, sets, recent window, every page == dense
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)

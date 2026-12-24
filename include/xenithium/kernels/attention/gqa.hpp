@@ -285,7 +285,7 @@ sycl::event gqa_bounds_range(sycl::queue &q, const GqaShape &s, const GqaCache &
 sycl::event gqa_select(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows, const gqa_bf16 *qb,
                        int budget, int pos_bound, const GqaScratch &sc, const int32_t *slot_heads = nullptr);
 // host reference of a page's score for one q head (tests): q . mid + spread x |q| . rad on the device's bf16 operands
-float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax);
+float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax, int dim = kQsaDim);
 
 // x bf16 [8][hidden] (rows < `rows` live, the rest finite); out bf16 [rows][hidden]. rope: device bf16
 // [>= cache.max_tokens][64]. wire: null with one card. Every row computes what a step of its own
@@ -328,12 +328,29 @@ struct GqaTrainedPrefill {
   int pitch = 0, rows_per_group = 0;
   const uint32_t *subtiles = nullptr; // low 4 group bits, then 4 per bundle of eight rows; indexed by union walk
 };
+// The pages a row block keeps whose last row lies in page np - 1: `floor`, or num / den of its np pages if that is more
+// (rounded up). A recent window of `recent` pages is always among them: the kGqaSelLocal every selection keeps are in the
+// budget, the rest come on top of it, kGqaSelMax pages in all at the most. A function of the block's absolute position alone, so the pages a row reads do not
+// depend on how its prompt was cut into calls or on where its prefix came from.
+constexpr int gqa_select_budget(int floor, int num, int den, int np) {
+  const int grown = num > 0 ? (np * num + den - 1) / den : 0;
+  return grown > floor ? grown : floor;
+}
+constexpr int gqa_select_total(int floor, int num, int den, int recent, int np) {
+  const int total = gqa_select_budget(floor, num, den, np) + recent - kGqaSelLocal;
+  return total < kGqaSelMax ? total : kGqaSelMax;
+}
+// The rows that share one page set on arch muse_glimmer (its many-row body's smallest work-group).
+inline constexpr int kGqaMuseSelRows = 8;
 struct GqaRowsSelect {
   int pages = 0;  // pages per (row block, kv head) once the call's context passes that many; 0 = dense
   // The block holding the call's last row keeps every page. For the call that ends a prompt: its last rows produce the
   // first reply token, and a shared page set is weakest where one row needs one far page (an exact repeat of an earlier
   // span is copied by one head from one page).
   bool dense_last_block = false;
+  int dense_from = -1;  // every block with a row of the call at or past this one keeps every page too (-1: none)
+  int num = 0, den = 1;  // num > 0: the budget grows with the context to num / den of its pages (gqa_select_budget)
+  int recent = kGqaSelLocal;  // the last pages up to a block's last row that it keeps whatever they score (gqa_select_total)
 };
 struct GqaPageSets {
   uint32_t *keys = nullptr;   // scratch: the pages' score keys, [blocks][hkv][key_stride]
@@ -348,7 +365,7 @@ struct GqaPageSets {
 size_t gqa_page_sets_bytes(const GqaShape &s, int rows_max, int block_rows, int max_tokens, GqaPageSets *layout = nullptr);
 void gqa_page_sets_bind(const GqaShape &s, int rows_max, int block_rows, int max_tokens, void *base, GqaPageSets &sets);
 // Score + select of every row block of m rows of one sequence at pos0 (blocks of block_rows rows, the attention body's;
-// q [m][hq][256] as prep wrote it; the cache's bounds must cover the call's own pages: gqa_bounds_range first).
+// q [m][hq][head_dim] as prep wrote it; the cache's bounds must cover the call's own pages: gqa_bounds_range first).
 sycl::event gqa_select_rows(sycl::queue &q, const GqaShape &s, int m, int pos0, int block_rows, const GqaCache &c, const gqa_bf16 *qb,
                             const GqaRowsSelect &select, const GqaPageSets &sets);
 // m consecutive rows of one sequence at positions pos0 .. pos0 + m - 1 (slot 0). Stage A: q|k|v and o on the
