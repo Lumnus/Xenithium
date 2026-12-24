@@ -23,6 +23,8 @@ constexpr Choice kW4ItemsChoices[] = {{"512"}, {"1024"}};
 constexpr Choice kAttnSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kSelectHeadsChoices[] = {{"auto", "auto (each request measures its heads)"}, {"same", "same (the count for every head)"}};
 constexpr Choice kPrefillSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
+constexpr Choice kPrefillSelectGrowChoices[] = {{"0", "0 (a fixed page count)"}, {"1/3"}};
+constexpr Choice kPrefillSelectRecentChoices[] = {{"16", "16 (1K tokens)"}, {"256", "256 (16K tokens)"}, {"512", "512 (32K tokens)"}};
 constexpr Choice kDecodeW4Choices[] = {{"exact", "exact (bf16 activations)"}, {"a8", "a8 (int8 activations, numerics change)"}};
 constexpr Choice kDecodeAttnChoices[] = {{"auto", "auto (int8-fast on int8 KV, else exact)"}, {"exact", "exact (hi + lo P)"},
     {"fast", "fast (bf16 P, numerics change)"}, {"int8", "int8 q.k (int8 KV, numerics change)"},
@@ -200,7 +202,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_SELECT", .flag = "--prefill-select", .label = "Long-prompt page selection", .group = Group::numerics, .kind = Kind::integer,
      .bounds = {.lo = 32, .hi = 4096, .choices = kPrefillSelectChoices, .zero_is_off = true}, .bind = bind<&serve::Options::prefill_select>(),
      .unit = "pages", .value_hint = "0|32..4096", .needs = {Capability::page_select}, .moves_memory = true,
-     .brief = "qwen35, opt-in: while a very long prompt is read, its rows attend only to the most relevant 64-token pages (the first, the last 16 and "
+     .brief = "qwen35 and muse_glimmer, opt-in: while a very long prompt is read, its rows attend only to the most relevant 64-token pages (the first, the last 16 and "
          "the best-scoring rest) instead of all of them. The prompt's last rows always read everything.\n"
          "\n"
          "`0`  read everything\n"
@@ -213,7 +215,36 @@ constexpr Setting kEntries[] = {
          "it was read. - a little KV pool: every KV page also stores its key bounds.\n"
          "Note: a prompt within 1.25x of the page count gains nothing; a shorter one is read as with `0`. Runs with `XEN_PREFILL_ATTN` auto or "
          "exact, on every KV cache (int8-v4 included). Beside the trained page selection it is the faster way to read long prompts: `256` there, "
-         "and the trained prompt reading (`XEN_TRAINED_QSA_PREFILL_XMX`) stays off."},
+         "and the trained prompt reading (`XEN_TRAINED_QSA_PREFILL_XMX`) stays off.\n"
+         "muse_glimmer: `1024` is the count to use, on the int8 KV with `XEN_PREFILL_ATTN` auto. Only its 13 full-attention layers select, the count grows with "
+         "the context (`XEN_PREFILL_SELECT_GROW`) and the most recent tokens are always read in full (`XEN_PREFILL_SELECT_RECENT`).\n"
+         "Its cost on muse_glimmer, measured downstream as next-token loss at 299K tokens against a full read: +0.004 when only the last prompt call selects; "
+         "+0.058 after 200K tokens were read at a third of the pages without the recent window. With the default window a whole 334K-token prompt of code and docs cost under 0.001 "
+         "(docs/muse-glimmer.md)."},
+    {.key = "XEN_PREFILL_SELECT_GROW", .flag = "--prefill-select-grow", .label = "Page selection: growth", .group = Group::numerics, .kind = Kind::text,
+     .bounds = {.choices = kPrefillSelectGrowChoices}, .bind = bind<&serve::Options::prefill_select_grow>(), .value_hint = "0|A/B",
+     .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer with `XEN_PREFILL_SELECT`: the share of the context's pages a row keeps once that is more than the setting's count, so a longer "
+         "prompt is not read through ever thinner a selection.\n"
+         "\n"
+         "`1/3`  a third of the pages (with 1,024 pages: from 197K tokens on)\n"
+         "`0`  the same count at every length\n"
+         "\n"
+         "Gives (a larger share): + accuracy on very long prompts.\n"
+         "Takes (a larger share): - prompt reading speed.\n"
+         "Note: any fraction `A/B` up to 1 with `B` up to 4096. A row never keeps more than 4,096 pages."},
+    {.key = "XEN_PREFILL_SELECT_RECENT", .flag = "--prefill-select-recent", .label = "Page selection: recent pages", .group = Group::numerics, .kind = Kind::integer,
+     .bounds = {.lo = 16, .hi = 2048, .choices = kPrefillSelectRecentChoices}, .bind = bind<&serve::Options::prefill_select_recent>(), .unit = "pages",
+     .value_hint = "16..2048", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "muse_glimmer with `XEN_PREFILL_SELECT`: the 64-token pages right before a row that it always reads, so only older text is selected from. "
+         "The pages past 16 come on top of the count.\n"
+         "\n"
+         "`512`  the last 32K tokens\n"
+         "`256`  the last 16K tokens: a little faster, a little less accurate\n"
+         "`16`  the last 1K tokens\n"
+         "\n"
+         "Gives (more pages): + accuracy.\n"
+         "Takes (more pages): - prompt reading speed. - the length from which selection starts: 1,024 pages and 512 recent ones select past 97K tokens."},
     {.key = "XEN_DECODE_W4", .flag = "--decode-w4", .label = "Decode int4 GEMMs", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kDecodeW4Choices}, .bind = bind<&serve::Options::decode_w4>(), .value_hint = "exact|a8",
      .needs = {Capability::decode_numerics}, .output = Output::numerics,

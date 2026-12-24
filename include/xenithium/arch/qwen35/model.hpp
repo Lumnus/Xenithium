@@ -238,6 +238,10 @@ struct ModelOptions {
   // fa attention body on the int8 or bf16 KV; set_prefill_options switches the page count on a model loaded with N > 0
   // (the bounds and the page-set scratch are the load's). 0 = dense prefill.
   int prefill_select = 0;
+  // Arch muse_glimmer, whose full layers alone select (a sliding layer reads its window): the budget grows with the
+  // context to num / den of its pages, prefill_select being its floor (num 0 = prefill_select alone), and the last
+  // prefill_select_recent pages up to a row block are always read, those past 16 on top (kernels::gqa_select_total).
+  int prefill_select_num = 0, prefill_select_den = 1, prefill_select_recent = 16;
   bool page_bounds() const { return attn_select > 0 || prefill_select > 0; }  // the caches keep every page's key bounds
   // A sequence measures its own page counts. On its first select_self selected steps every
   // head keeps attn_select pages and the model reads the page scores the select launch computes anyway; from them
@@ -604,7 +608,8 @@ class Model {
   // dst must hold pages for them). After either the slot continues with a prefill call at the snapshot's position.
   size_t snap_bytes(int c) const;  // one snapshot on card c
   int snap_capacity() const { return snap_cap_; }
-  int snap_save(int slot);         // an id, -1 = every snapshot in use
+  // an id, -1 = every snapshot in use, -2 = not a state to continue from (dense_tail_ at a page's end)
+  int snap_save(int slot);
   // Pins the host buffers of up to n more snapshot ids ahead of their first use; the engine's idle work calls it after
   // the load. Returns the ids pinned (0: all are).
   int snap_prepin(int n);
@@ -965,6 +970,7 @@ class Model {
     int layer0 = -1;
   };
   AttnCaches attn_caches(size_t card) const;
+  AttnCaches bound_caches(size_t card) const;  // those that keep page key bounds (a sliding layer's ring keeps none)
   // Page selection: a page's key bounds are written once, when its sequence's position leaves it
   // (kernels::gqa_bounds_page; a decode step writes none). step_positions(): the position of each segment of the last
   // step, taken before its accept; close_pages(those): after the accept's counts and a tree's K / V move.
@@ -1088,6 +1094,9 @@ class Model {
   void lend_apply(int target);         // lend exactly the regions usable at `target`; the pool's limit follows
   bool lend_raise(int short_pages);    // pages past the limit back to the KV
   // the snapshot store (host buffers allocated on first use, kept for reuse)
+  // arch muse_glimmer, [slot]: its last prefill call ended a page-selected prompt, whose last page's rows read every page
+  std::vector<char> dense_tail_;
+  kernels::GqaRowsSelect prefill_select_of(const kernels::GqaShape &s, int slot, int64_t pos, int rows, bool ends_prompt);
   struct SnapRec {
     int64_t pos = 0;
     int qsa_owner=-1;  // exact complete groups still resident in this logical slot

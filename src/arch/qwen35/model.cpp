@@ -174,6 +174,7 @@ constexpr int kA8BodyTp1 = 1, kA8BodyTp2 = 3;
 // The smallest attention row block the fa body runs at 6 q heads per kv head (prefill_attn_rows 16; the default is
 // 40): the page-set scratch of a page-selected prefill holds a chunk in blocks of this size.
 constexpr int kPfSelectBlockRows = 16;
+int pf_select_block_rows(const k::GqaShape &s) { return s.muse ? k::kGqaMuseSelRows : kPfSelectBlockRows; }
 int Model::a8_body_for(int body) const {
   if (body >= 0) return body;
   return fab_.size() == 1 ? kA8BodyTp1 : kA8BodyTp2;
@@ -418,7 +419,7 @@ ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt
         .partial = static_cast<size_t>(R) * H * 4,
         .q = static_cast<size_t>(R) * static_cast<size_t>(as.hq()) * k::kQsaDim * 2,
         .sdpa = bytes_if(opt.prefill_attn == k::kGqaAttnSdpa, [&] { return k::gqa_sdpa_scratch_bytes(as, R, cap); }),  // oneDNN's attention
-        .page_sets = bytes_if(opt.prefill_select > 0, [&] { return k::gqa_page_sets_bytes(as, R, kPfSelectBlockRows, cap); }),  // the smallest row block's
+        .page_sets = bytes_if(opt.prefill_select > 0, [&] { return k::gqa_page_sets_bytes(as, R, pf_select_block_rows(as), cap); }),  // the smallest row block's
         .split_recv = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 4; }),
         .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 2; }),
         .split_seq_tab = bytes_if(split, [] { return k::kPairSplitSeqTabBytes; }),
@@ -810,7 +811,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         if (pr.sdpa)  // oneDNN's attention, one kv head's context in f16 + q / o
           k::gqa_sdpa_scratch_bind(as, R, static_cast<int>(cap_), dev(*pr.sdpa), a);
         if (pr.page_sets)  // the row blocks' page sets, sized for the smallest row block
-          k::gqa_page_sets_bind(as, R, kPfSelectBlockRows, static_cast<int>(cap_), dev(*pr.page_sets), a.sel);
+          k::gqa_page_sets_bind(as, R, pf_select_block_rows(as), static_cast<int>(cap_), dev(*pr.page_sets), a.sel);
         if (pr.split_recv) {  // the two-card sums: split sum (recv, flags, side queue) and the chunk mailbox
           // pf_split.rows stays the halves on every pair of cards (pf_pair_rows): a GEMM's route goes by the rows of its call (the
           // short-call and oneDNN row thresholds), and the producers and consumers run a card's own rows as one call,
@@ -1003,6 +1004,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     if (mtp_) mtp_->set_mrope(true);
   }
   seqs_.assign(NS, Seq{});
+  dense_tail_.assign(NS, 0);
   if (opt.select_self < 0 || opt.select_self > 64) throw std::invalid_argument("qwen35 model: select_self 0 (off) or 1..64 steps");
   if (opt.select_self > 0 && opt.attn_select > 0) {
     self_.assign(NS, SelfSelect{});
@@ -1767,6 +1769,8 @@ int Model::snap_save(int slot) {
   save_seq();
   const Seq &sq = seqs_[static_cast<size_t>(slot)];
   if (!sq.pf_committed) throw std::logic_error("qwen35 model: a snapshot is taken right after a prefill call (a committed state)");
+  // a page-selected prompt that ends on a page: its last 64 rows read every page, which they do not inside a longer prompt
+  if (dense_tail_[static_cast<size_t>(slot)] && sq.pos % k::kQsaPage == 0) return -2;
   int id = -1;
   for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
     if (!snaps_[i].used) id = static_cast<int>(i);
@@ -1846,6 +1850,7 @@ void Model::snap_restore(int slot, int id) {
   sq.parity = r.parity;
   sq.pf_committed = true;
   batch_slots_.erase(std::remove(batch_slots_.begin(), batch_slots_.end(), slot), batch_slots_.end());
+  dense_tail_[static_cast<size_t>(slot)] = 0;
   load_seq();
 }
 
@@ -2619,6 +2624,12 @@ Model::AttnCaches Model::attn_caches(size_t card) const {
   return a;
 }
 
+Model::AttnCaches Model::bound_caches(size_t card) const {
+  AttnCaches a = attn_caches(card);
+  std::erase_if(a.caches, [](const k::GqaCache &c) { return !c.kmin; });
+  return a;
+}
+
 std::vector<int64_t> Model::step_positions() {
   save_seq();  // the current slot's position into seqs_
   std::vector<int64_t> pos(batch_slots_.size());
@@ -2703,7 +2714,7 @@ void Model::close_pages(std::span<const int64_t> pos_before) {
     }
     if (sl.empty()) return;
     for (size_t c = 0; c < cards_.size(); ++c) {
-      const AttnCaches attn = attn_caches(c);
+      const AttnCaches attn = bound_caches(c);
       if (attn.caches.empty()) continue;
       const k::GqaShape shape = attn_.shape_of(static_cast<int>(c), attn.layer0);
       for (size_t i0 = 0; i0 < sl.size(); i0 += k::kGqaMoveSegs)
@@ -2718,7 +2729,7 @@ void Model::close_pages(std::span<const int64_t> pos_before) {
     const int64_t page = pos_before[i] / k::kQsaPage;
     if (seqs_[static_cast<size_t>(slot)].pos / k::kQsaPage == page) continue;  // still writing the page
     for (size_t c = 0; c < cards_.size(); ++c) {
-      const AttnCaches attn = attn_caches(c);
+      const AttnCaches attn = bound_caches(c);
       if (attn.caches.empty()) continue;
       const k::GqaShape shape = attn_.shape_of(static_cast<int>(c), attn.layer0);
       for (size_t j = 0; j < attn.caches.size(); j += k::kGqaMoveCaches)
@@ -2820,7 +2831,15 @@ void Model::check_prefill_select(const ModelOptions &o) const {
   if (o.prefill_select == 0) return;
   if (o.prefill_select < 32 || o.prefill_select > k::kGqaSelMax) throw std::invalid_argument("qwen35 model: prefill_select 0 or 32..4096 pages");
   if (cfg_.flint || cfg_.llama())
-    throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) is built for qwen35 (6 q heads per kv head, head_dim 256)");
+    throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) is built for qwen35 (6 q heads per kv head, head_dim 256) and muse_glimmer");
+  if (cfg_.muse && (o.kv != k::QsaKv::i8 || o.prefill_attn_qk != 1 || o.prefill_attn_p_lo))
+    throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) on muse_glimmer runs on the int8 KV with the int8-fast attention");
+  if (!cfg_.muse && (o.prefill_select_num != 0 || o.prefill_select_recent != k::kGqaSelLocal))
+    throw std::invalid_argument("qwen35 model: a page budget that grows and a recent window are muse_glimmer's");
+  if (o.prefill_select_num < 0 || o.prefill_select_den < 1 || o.prefill_select_num > o.prefill_select_den || o.prefill_select_den > k::kGqaSelMax)
+    throw std::invalid_argument("qwen35 model: the page budget grows to a share of the pages, 0 .. 1");
+  if (o.prefill_select_recent < k::kGqaSelLocal || o.prefill_select_recent > k::kGqaSelMax / 2)
+    throw std::invalid_argument("qwen35 model: prefill_select_recent 16..2048 pages");
   if (o.prefill_slices || o.prefill_attn_slices || o.prefill_attn != k::kGqaAttnFa)
     throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) runs the many-row fa attention body (prefill_attn 3, no slices)");
   const bool exact = o.prefill_attn_qk == 0 && o.prefill_attn_p_lo, hi_only = o.prefill_attn_qk == 0 && !o.prefill_attn_p_lo;
@@ -2828,6 +2847,18 @@ void Model::check_prefill_select(const ModelOptions &o) const {
   if (!(exact || (o.kv != k::QsaKv::bf16 ? int8_fast : hi_only)))
     throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) runs the exact attention numerics, int8 q.k with P hi only on the int8 / int8-v4 KV "
                                 "(int8-fast) or P hi only on the bf16 KV (fast)");
+}
+
+// The page selection of a call's layer. Arch muse_glimmer: a sliding layer reads its window, and the call that ends a
+// prompt reads the prompt's last page of rows densely, so that every row below a prompt's last multiple of 64 is the
+// same row in a longer prompt.
+k::GqaRowsSelect Model::prefill_select_of(const k::GqaShape &s, int slot, int64_t pos, int rows, bool ends_prompt) {
+  if (!s.muse) return {.pages = opt_.prefill_select, .dense_last_block = ends_prompt};
+  if (opt_.prefill_select == 0 || s.window > 0) return {};
+  const int64_t end = pos + rows, last_page = std::max(pos, (end - 1) / k::kQsaPage * k::kQsaPage);
+  dense_tail_[static_cast<size_t>(slot)] = ends_prompt && (end + k::kQsaPage - 1) / k::kQsaPage > opt_.prefill_select;
+  return {.pages = opt_.prefill_select, .dense_from = ends_prompt ? static_cast<int>(last_page - pos) : -1, .num = opt_.prefill_select_num,
+          .den = opt_.prefill_select_den, .recent = opt_.prefill_select_recent};
 }
 
 void Model::check_decode_attn(const StepOptions &o) const {
@@ -2861,6 +2892,7 @@ void Model::set_prefill_options(const ModelOptions &o) {
   opt_.prefill_attn_p_lo = o.prefill_attn_p_lo;
   opt_.prefill_attn_qk = o.prefill_attn_qk;
   opt_.prefill_select = o.prefill_select;
+  opt_.prefill_select_num = o.prefill_select_num, opt_.prefill_select_den = o.prefill_select_den, opt_.prefill_select_recent = o.prefill_select_recent;
   opt_.prefill_w4_dequant = o.prefill_w4_dequant;
   k::w4a16_pf_set_dequant(o.prefill_w4_dequant);
   if (o.prefill_w4_a8)  // the scratch is reserved at load when W4A8 was on then
@@ -3608,7 +3640,7 @@ bool Model::pf_step(int layers) {
             // workspace is populated for a different slot. Keep batched QKV/O.
             k::gqa_rows(q, as, sg.m, cd.pf_xn + r0 * static_cast<size_t>(H), w, kv_view(cd.kv[l], sg.slot), cd.rope, cd.pf_pos + r0 / 4, static_cast<int>(sg.pos), ss,
                         C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix + r0 * static_cast<size_t>(H), opt_.prefill_attn, opt_.prefill_attn_rows, opt_.prefill_attn_p_lo,
-                        opt_.prefill_attn_qk, k::GqaRowsSelect{.pages = opt_.prefill_select, .dense_last_block = sg.next < 0},
+                        opt_.prefill_attn_qk, prefill_select_of(ash, sg.slot, sg.pos, sg.m, sg.next < 0),
                         segment_plan.pages?&segment_plan:nullptr);
             if(pf_merged && l==3 && c==0)
               std::fprintf(stderr,"QSA_MERGED_PREFILL slot=%d pos=%lld rows=%d route=%s\n",sg.slot,
@@ -3621,7 +3653,7 @@ bool Model::pf_step(int layers) {
         const auto e = k::gqa_rows(fab_.compute(c), ash, m, cd.pf_xn, attn_.w[c][l], kv_view(cd.kv[l], slot_), cd.rope, cd.pf_pos,
                                    static_cast<int>(pos_), sc, C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix, opt_.prefill_attn, opt_.prefill_attn_rows,
                                    opt_.prefill_attn_p_lo, opt_.prefill_attn_qk,
-                                   k::GqaRowsSelect{.pages = opt_.prefill_select, .dense_last_block = ends_prompt},
+                                   prefill_select_of(ash, slot_, pos_, m, ends_prompt),
                                    pf_plan[c].pages ? &pf_plan[c] : nullptr);
         if (pf_plan[c].pages) {
           const uint64_t bit=uint64_t(1)<<trained_qsa_layer_[l];

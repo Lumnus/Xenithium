@@ -327,7 +327,7 @@ class StepModel {
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what
   // is not in its KV pages: the recurrent states, a drafter's rings) and a request may continue another's sequence:
   //   snap_save(slot): the slot's state at its position, right after a prefill call, into the store: an id, or -1 when
-  //     the store is full (the engine frees one and asks again);
+  //     the store is full (the engine frees one and asks again), or -2 when this state is none to continue from;
   //   snap_restore(slot, id): the slot back at the snapshot's position. Its KV pages below that position must be the ones
   //     the snapshot was taken over (the same slot, no write below it since);
   //   snap_fork(dst, src, id): slot dst gets a copy of slot src's KV pages below the snapshot's position (dst reserved

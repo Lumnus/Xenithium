@@ -2259,7 +2259,7 @@ void BatchEngine::pc_snapshot(int slot, int64_t pos, bool mark, bool inside) {
   if (!c.snaps.empty() && c.snaps.back().pos >= pos) pc_drop(slot, pos - 1);  // the same position again: the newer state
   auto save = [&] { return inside ? m_.snap_take() : m_.snap_save(slot); };
   int id = save();
-  if (id == -2) return;  // nothing captured inside the call
+  if (id == -2) return;  // nothing captured inside the call, or not a state to continue from
   while (id < 0) {
     if (!pc_free_one(slot, mark)) return;  // nothing it may displace
     id = save();
