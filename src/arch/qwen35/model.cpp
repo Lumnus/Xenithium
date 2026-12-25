@@ -91,8 +91,10 @@ struct Model::Card {
 namespace {
 constexpr int kRecInts = k::kSegs16 * k::kSegRec;  // one step's segment records
 constexpr int kMtpPasses = Model::kMtpDepthMax + 1;  // pass 1 + up to kMtpDepthMax chained passes
-// arch flint: the ring pages a snapshot keeps per sliding layer, >= (window 513 - 1) / 64 + 2
-constexpr int kRingSnapPages = 10;
+// The ring pages a snapshot keeps of a sliding layer: every page its window touches at any position, and one more. The
+// ring holds as many: a prefill chunk of 64 rows or more beside the window (AttnSet::ring_pages).
+constexpr int ring_snap_pages(int window) { return (window - 2) / k::kQsaPage + 3; }
+static_assert(ring_snap_pages(513) == 10 && ring_snap_pages(2048) == 34);  // arch flint, arch muse_glimmer
 // A prefill chunk buffer holds 4 rows past the chunk: the decode kernels of a short last slice read and write 4 rows.
 constexpr int kPfPadRows = 4;
 // A chunk's own rope rows are allocated with one page past them.
@@ -438,7 +440,7 @@ size_t ring_snapshot_bytes(const AttnSet &attn, int ring_rows, int card) {
   const k::GqaShape as = attn.shape_of(card);
   size_t b = 0;
   for (int l : attn.layers)
-    if (attn.ring_pages(l, ring_rows) > 0) b += kRingSnapPages * k::gqa_page_total_bytes(as);
+    if (attn.ring_pages(l, ring_rows) > 0) b += static_cast<size_t>(ring_snap_pages(attn.window[static_cast<size_t>(l)])) * k::gqa_page_total_bytes(as);
   return b;
 }
 
@@ -1631,11 +1633,10 @@ size_t Model::snap_bytes(int c) const {
   return snapshot_bytes_of(gdn_, attn_, ring_rows_, c) + drafter;
 }
 
-// arch flint: a snapshot at pos holds each sliding layer's ring pages of the positions a row at pos or after
-// reads below pos: the pages (p / 64) of p in [pos - window + 1, pos), at most kRingSnapPages, as [k][v][k scales][v
-// scales] x kRingSnapPages pages per layer (page j = page number pos0 + j, pos0 = max(0, (pos - 1) / 64 + 1 -
-// kRingSnapPages)). The full layers' KV is in the slot's pool pages (kept by the prefix cache) and nothing else holds
-// sequence state.
+// Sliding layers (arch flint, arch muse_glimmer): a snapshot at pos holds each one's ring pages of the positions a row at
+// pos or after reads below pos: the pages (p / 64) of p in [pos - window + 1, pos), at most n = ring_snap_pages(window),
+// as [k][v][k scales][v scales] x n pages per layer (page j = page number pos0 + j, pos0 = max(0, (pos - 1) / 64 + 1 -
+// n)). The full layers' KV is in the slot's pool pages (kept by the prefix cache) and nothing else holds sequence state.
 size_t Model::ring_snap_bytes(int c) const { return ring_snapshot_bytes(attn_, ring_rows_, c); }
 
 // The slot's ring windows at pos <-> buf (ring_snap_bytes' layout) on q; at most two contiguous runs of ring pages per
@@ -1646,7 +1647,6 @@ sycl::event Model::ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, 
   const size_t kvb = k::gqa_page_kv_bytes(as), sfb = sc ? k::gqa_page_scale_floats(as) * 4 : 0;
   const size_t vb = k::gqa_page_v_bytes(as), vsfb = sc ? k::gqa_page_vscale_floats(as) * 4 : 0;
   const int64_t pn1 = pos > 0 ? (pos - 1) / k::kQsaPage + 1 : 0;  // page numbers [pn0, pn1)
-  const int64_t pn0 = std::max<int64_t>(0, pn1 - kRingSnapPages);
   sycl::event last;
   bool first = true;
   auto cp = [&](void *dst, const void *src, size_t n) {
@@ -1657,18 +1657,20 @@ sycl::event Model::ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, 
     const k::GqaCache &kc = cards_[static_cast<size_t>(c)]->kv[static_cast<size_t>(l)];
     const int rp = kc.ring_pages;
     if (rp <= 0) continue;
+    const int pages = ring_snap_pages(attn_.window[static_cast<size_t>(l)]);
+    const int64_t pn0 = std::max<int64_t>(0, pn1 - pages);
     struct B {
       char *base;
       size_t pb;
     };
     const B bufs[4] = {{static_cast<char *>(static_cast<void *>(kc.k)), kvb}, {static_cast<char *>(static_cast<void *>(kc.v)), vb},
                        {reinterpret_cast<char *>(kc.ks), sfb}, {reinterpret_cast<char *>(kc.vs), vsfb}};
-    // each part at its own offset ([k][v][k scales][v scales] x kRingSnapPages)
+    // each part at its own offset ([k][v][k scales][v scales] x pages)
     size_t off = 0;
     for (int bi = 0; bi < (sc ? 4 : 2); ++bi) {
       const B &bb = bufs[bi];
       char *h = buf + off;
-      off += kRingSnapPages * bb.pb;
+      off += static_cast<size_t>(pages) * bb.pb;
       for (int64_t pn = pn0; pn < pn1;) {  // a run of consecutive ring indices
         const int64_t ri = pn % rp;
         const int64_t run = std::min<int64_t>(pn1 - pn, rp - ri);
@@ -1679,7 +1681,7 @@ sycl::event Model::ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, 
         pn += run;
       }
     }
-    buf += kRingSnapPages * (kvb + vb + sfb + vsfb);  // = gqa_page_total_bytes (ring_snap_bytes)
+    buf += static_cast<size_t>(pages) * (kvb + vb + sfb + vsfb);  // = gqa_page_total_bytes (ring_snap_bytes)
   }
   return last;
 }
@@ -1742,11 +1744,13 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
       h += sb + wb;
     }
     if (dflash_) {
+      // without a GDN layer nothing on q has waited yet for the staging buffer (its last user; a restore: the host copy)
+      if (gdn_.layers.empty()) q.ext_oneapi_submit_barrier({dep});
       dflash_->ring_copy(static_cast<int>(c), q, slot, h, save);
       last = q.ext_oneapi_submit_barrier();
       h += dflash_->ring_slot_bytes(static_cast<int>(c));
     }
-    if (cfg_.flint) {  // the sliding layers' ring windows
+    if (ring_snap_bytes(static_cast<int>(c)) > 0) {  // the sliding layers' ring windows
       const sycl::event e = ring_snap_copy(static_cast<int>(c), q, slot, r.pos, h, save, dep);
       dep = sycl::event{};
       last = q.ext_oneapi_submit_barrier({e});
@@ -3947,9 +3951,9 @@ bool Model::pf_step(int layers) {
   lh_flush();
   mark(pf_prof_.head);
   pf_prof_.split += split_ms;
-  if (snap >= 0 && cfg_.flint) {  // arch flint: the ring windows at snap (the rings still hold them: ring_rows_ >= the chunk)
+  if (snap >= 0 && ring_snap_bytes(0) > 0) {  // the sliding layers' ring windows at snap: ring_rows_ >= the chunk still holds them
     for (size_t c = 0; c < C; ++c) {
-      // after the drafter's rings (snap_bytes' layout; flint has no GDN layer)
+      // after the drafter's rings (snap_bytes' layout; an arch with sliding layers has no GDN layer)
       char *rb = static_cast<char *>(cap_buf_[c]) + (snap_bytes(static_cast<int>(c)) - ring_snap_bytes(static_cast<int>(c)));
       ring_snap_copy(static_cast<int>(c), fab_.compute(c), slot_, snap, rb, true, {});
       fab_.compute(c).wait_and_throw();
