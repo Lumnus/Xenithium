@@ -172,4 +172,5 @@ A `0` in `XEN_DRAFT_DEPTHS` does not stop the drafts at that stream count: a few
 not at all. At 11 to 13 streams that is faster than one draft for each.
 
 Without the drafter, single-stream decode was 69–70 tok/s. Host gates `muse_glimmer`,
-`muse-math` and `muse-vision` pass.
+`muse-math`, `muse-vision` and `muse-cpu-kernels` pass. The CPU kernels (host-only references for the
+prep, int8-fast attention and packed W4A16 rows / swiglu) build without oneAPI; see [CPU kernels](cpu-kernels.md).

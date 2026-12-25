@@ -55,7 +55,7 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   // the dense 27B's heads, not group 16) over the whole lm_head. Without a drafter checkpoint it serves without drafts.
   if (muse && o.drafter_model.empty()) o.drafter = 0;
   if (muse && o.drafter != 0 && !o.drafter_model.empty())
-    o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
+    o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
     o.drafter_mtp_from = 0, o.draft_vocab = 0;
   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
   const bool pf_attn_auto = o.prefill_attn == "auto";

@@ -44,6 +44,26 @@ sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const G
     throw std::invalid_argument("gqa_attn_seg_xl: groups of 1 / 2 / 4 / 8 rows");
   }
   if (!s.dec_exact()) {  // the decode attention numerics (grp 6, D 256; gqa_decode checked the shape)
+    if (s.grp() == 16 && s.head_dim == 128) {  // Muse's group 16 at 256 GRF: the served decode numerics on 1 / 2 / 4 rows
+    // tree steps on int8-fast: the tree instance on 2- / 4-row groups (side rows in work-groups of their own)
+    if (tree && i8 && s.dec_qk == 1 && !s.dec_p_lo && (rm == 2 || rm == 4)) {
+      if (rm == 2) return attn_seg<QsaKv::i8, 16, 2, 1, false, 128, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+      return attn_seg<QsaKv::i8, 16, 4, 1, false, 128, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+    }
+#define XEN_MUSE(RM)                                                                                                        \
+  if (rm == RM) {                                                                                                           \
+    if (!i8) return attn_seg<QsaKv::bf16, 16, RM, 1, false, 128, 0, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf); \
+    if (s.dec_qk == 0) return attn_seg<QsaKv::i8, 16, RM, 1, false, 128, 0, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf); \
+    if (s.dec_qk == 2) return attn_seg<QsaKv::i8, 16, RM, 1, false, 128, 2, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf); \
+    return s.dec_p_lo ? attn_seg<QsaKv::i8, 16, RM, 1, false, 128, 1, true>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf)      \
+                      : attn_seg<QsaKv::i8, 16, RM, 1, false, 128, 1, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);    \
+  }
+      XEN_MUSE(1)
+      XEN_MUSE(2)
+      XEN_MUSE(4)
+#undef XEN_MUSE
+      throw std::invalid_argument("gqa_attn_seg_xl: Muse's decode attention numerics run groups of 1 / 2 / 4 rows");
+    }
     // tree steps on int8-fast run the tree instance on the served row groups, as the exact
     // numerics below (side rows in work-groups of their own); the other modes keep the side rows' units in the row group
     if (tree && i8 && s.dec_qk == 1 && !s.dec_p_lo && (rm == 2 || rm == 4)) {

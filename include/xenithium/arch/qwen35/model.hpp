@@ -305,6 +305,7 @@ struct StepOptions {
   // its pick, 128 / 256); the same bits either way
   int attn_pf = -1;
   int attn_grf = 0;
+  int attn_rows = 0;  // A/B: the group kernel's rows per group (0 = auto: gqa_attn_group)
 };
 
 // Card 0's GPU time per module in the last step (us, summed over layers), and the step's GPU span.

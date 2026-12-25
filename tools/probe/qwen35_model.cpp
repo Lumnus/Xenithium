@@ -192,6 +192,7 @@ bool parse_step_opts(const std::string &list, q35::StepOptions &o) {
     else if (key == "aplo") o.attn_p_lo = v != 0;  // Decode attention P hi + lo (1) or hi only (0)
     else if (key == "apf") o.attn_pf = v;  // Decode attention L2 prefetch (-1 auto, 0, 1)
     else if (key == "agrf") o.attn_grf = v;  // Decode attention register file (0 auto, 128, 256)
+    else if (key == "arows") o.attn_rows = v;  // A/B: the group kernel's rows per group (0 = auto)
     else {
       std::fprintf(stderr, "model35: step option %s unknown\n", key.c_str());
       return false;

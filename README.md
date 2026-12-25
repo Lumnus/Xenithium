@@ -469,6 +469,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | :--- | :--- |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
 | 🧠 [Muse-Glimmer-1.5-30B](docs/muse-glimmer.md) | GPTQ int4 recipe, vision + DFlash 2 setup, and measured benchmarks |
+| 🧪 [CPU Kernels](docs/cpu-kernels.md) | Host references for the Muse-Glimmer attention / W4A16 kernels and the other kernel families |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
 | 🧭 [Web Console Guide](docs/console.md) | Build, start / stop / restart, access from the network, API keys, every screen |
 | 🖥️ [Launcher TUI Guide](docs/launcher.md) | Interface navigation, diagnostics, and real-time monitoring |

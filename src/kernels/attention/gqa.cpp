@@ -853,7 +853,10 @@ GqaGroup gqa_attn_group(const GqaShape &s, int seg, int pos_bound) {
     return {2, 128};
   }
   if (s.head_dim == 128 && s.grp() == 16) {  // Muse: RM*G <= 64 in the segment kernel, so at most 4 rows
-    if (!s.dec_exact()) return {1, 128};  // the decode attention numerics run 1-row groups at 128 GRF (attn_seg128)
+    // The served decode numerics stay on the 1-row 128-GRF instance (attn_seg128): measured faster than the 256-GRF
+    // 1- / 2- / 4-row instances at the short contexts the decode bench uses (19.1 vs 19.5 / 20.0 / 21.6 ms per 16-row
+    // step at 1,280 tokens of context on two B70s). The 256-GRF Muse instances remain for A/B (agrf / arows).
+    if (!s.dec_exact()) return {1, 128};
     if (seg <= 1) return {1, 128};
     if (seg <= 2) return {2, 128};
     return {4, 128};
@@ -1032,9 +1035,11 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
   }
   // tree segments (records' kSegTree) run on the dense group kernel, with the decode attention numerics too (the
   // chain instances' side-row units read their path's K codes / V rows)
-  if (step.tree && (step.stride < kSegRec || step.select > 0 || step.attn_rows < 0 || s.window > 0 || s.head_dim != kD ||
+  const bool muse_tree = s.head_dim == 128 && s.grp() == 16 && s.muse;
+  if (step.tree && (step.stride < kSegRec || step.select > 0 || step.attn_rows < 0 ||
+                    (!muse_tree && (s.window > 0 || s.head_dim != kD)) ||
                     seg_size(rows, step.seg_rows) > kTreeRows))
-    throw std::invalid_argument("gqa_decode: a tree step runs on records, the dense group kernel, int8 / int8-v4 / bf16 KV at head_dim 256, <= 16 rows per segment");
+    throw std::invalid_argument("gqa_decode: a tree step runs on records, the dense group kernel, <= 16 rows per segment (qwen35: head_dim 256; Muse: group 16 at 128 with its windows)");
   // grid splits: the most any row can use (positions < pos_bound); idle work-groups return at once. Windowed: one per
   // tile slot (gqa_win_splits)
   const int ns = s.window > 0 ? gqa_win_splits(s.window) : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
@@ -1055,6 +1060,10 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
     if (step.attn_rows != 0) gg.rows = step.attn_rows;
     if (step.attn_grf > 0) gg.grf = step.attn_grf;
     if (step.attn_pf >= 0) gg.pf = step.attn_pf != 0;
+    if (step.tree && s.head_dim == 128 && s.grp() == 16 && s.muse && !s.dec_exact()) {
+      gg.rows = seg <= 2 ? 2 : 4;  // the Muse tree instances run 2- / 4-row groups at 256 GRF
+      gg.grf = 256;
+    }
     const bool dfa = g_dec_fa_on && !trained && !sel && (!step.tree || rows >= kDfaTreeRows) && seg == rows && rows <= 16 && s.kv != QsaKv::bf16 && s.head_dim == kD && s.grp() == 6 &&
                      s.gate && s.window == 0 && step.attn_rows == 0 && (step.stride == 0 || step.stride >= kSegRec) &&
                      ((rows >= kDfaChainRows && step.pos_bound >= kDfaChainPos) || (rows >= kDfaShortChainRows && step.pos_bound >= kDfaShortChainPos));
@@ -1086,6 +1095,7 @@ struct MoveBufs {
   uint8_t *k[kGqaMoveCaches], *v[kGqaMoveCaches];
   float *ks[kGqaMoveCaches], *vs[kGqaMoveCaches];
   const int32_t *pages[kGqaMoveCaches];
+  int ring[kGqaMoveCaches] = {};
 };
 }  // namespace
 
@@ -1098,8 +1108,9 @@ sycl::event gqa_kv_move(sycl::queue &q, const GqaShape &s, const GqaCache *cache
   MoveBufs b{};
   for (int l = 0; l < n_caches; ++l) {
     const GqaCache &c = caches[l];
-    if (c.ring_pages > 0 || p0 < 0 || p0 + mv.from[mv.n - 1] >= c.max_tokens) throw std::invalid_argument("gqa_kv_move: no rings, rows inside the capacity");
+    if (p0 < 0 || p0 + mv.from[mv.n - 1] >= c.max_tokens) throw std::invalid_argument("gqa_kv_move: rows inside the capacity");
     b.k[l] = c.k, b.v[l] = c.v, b.ks[l] = c.ks, b.vs[l] = c.vs, b.pages[l] = c.pages + static_cast<size_t>(slot) * c.slot_pages;
+    b.ring[l] = c.ring_pages;
   }
   const int hkv = s.hkv(), krow = s.head_dim * s.kv_elem(), vrow = s.v_row_bytes();
   const int kch = krow / 16, vch = vrow / 16, ch = kch > vch ? kch : vch;
@@ -1107,7 +1118,10 @@ sycl::event gqa_kv_move(sycl::queue &q, const GqaShape &s, const GqaCache *cache
   const bool scaled = qsa_kv_scaled(s.kv);
   return q.parallel_for<GqaKvMoveK>(sycl::range<3>(static_cast<size_t>(n_caches), static_cast<size_t>(hkv), static_cast<size_t>(ch)), [=](sycl::item<3> it) {
     const int l = static_cast<int>(it[0]), h = static_cast<int>(it[1]), c = static_cast<int>(it[2]);
-    auto slot_of = [&](int p) { return (static_cast<size_t>(b.pages[l][p / kPage]) * hkv + h) * kPage + p % kPage; };
+    auto slot_of = [&](int p) {
+      const int page = b.ring[l] > 0 ? (p / kPage) % b.ring[l] : p / kPage;
+      return (static_cast<size_t>(b.pages[l][page]) * hkv + h) * kPage + p % kPage;
+    };
     for (int i = 0; i < mv.n; ++i) {
       const size_t src = slot_of(p0 + mv.from[i]), dst = slot_of(p0 + mv.to[i]);
       if (src == dst) continue;
@@ -1134,6 +1148,7 @@ sycl::event gqa_kv_move_many(sycl::queue &q, const GqaShape &s, const GqaCache *
     float *ks[kGqaMoveCaches], *vs[kGqaMoveCaches];
     const int32_t *pages[kGqaMoveCaches];
     int slot_pages[kGqaMoveCaches];
+    int ring[kGqaMoveCaches] = {};
     Seg seg[kGqaMoveSegs];
   } b{};
   for (int i = 0; i < n_segs; ++i) {  // gqa_kv_move's checks per segment
@@ -1148,12 +1163,13 @@ sycl::event gqa_kv_move_many(sycl::queue &q, const GqaShape &s, const GqaCache *
     g = Seg{segs[i].slot, segs[i].p0, mv.n, 0, 0};
     for (int j = 0; j < mv.n; ++j) g.from |= static_cast<uint64_t>(mv.from[j]) << (4 * j), g.to |= static_cast<uint64_t>(mv.to[j]) << (4 * j);
     for (int l = 0; l < n_caches; ++l)
-      if (caches[l].ring_pages > 0 || segs[i].p0 < 0 || segs[i].p0 + mv.from[mv.n - 1] >= caches[l].max_tokens)
-        throw std::invalid_argument("gqa_kv_move: no rings, rows inside the capacity");
+      if (segs[i].p0 < 0 || segs[i].p0 + mv.from[mv.n - 1] >= caches[l].max_tokens)
+        throw std::invalid_argument("gqa_kv_move: rows inside the capacity");
   }
   for (int l = 0; l < n_caches; ++l) {
     const GqaCache &c = caches[l];
     b.k[l] = c.k, b.v[l] = c.v, b.ks[l] = c.ks, b.vs[l] = c.vs, b.pages[l] = c.pages, b.slot_pages[l] = c.slot_pages;
+    b.ring[l] = c.ring_pages;
   }
   const int hkv = s.hkv(), krow = s.head_dim * s.kv_elem(), vrow = s.v_row_bytes();
   const int kch = krow / 16, vch = vrow / 16, ch = kch > vch ? kch : vch;
@@ -1163,7 +1179,10 @@ sycl::event gqa_kv_move_many(sycl::queue &q, const GqaShape &s, const GqaCache *
     const int l = static_cast<int>(it[0]) % n_caches, si = static_cast<int>(it[0]) / n_caches, h = static_cast<int>(it[1]), c = static_cast<int>(it[2]);
     const Seg g = b.seg[si];
     const int32_t *pg = b.pages[l] + static_cast<size_t>(g.slot) * b.slot_pages[l];
-    auto slot_of = [&](int p) { return (static_cast<size_t>(pg[p / kPage]) * hkv + h) * kPage + p % kPage; };
+    auto slot_of = [&](int p) {
+      const int page = b.ring[l] > 0 ? (p / kPage) % b.ring[l] : p / kPage;
+      return (static_cast<size_t>(pg[page]) * hkv + h) * kPage + p % kPage;
+    };
     for (int i = 0; i < g.n; ++i) {
       const size_t src = slot_of(g.p0 + static_cast<int>((g.from >> (4 * i)) & 15u)), dst = slot_of(g.p0 + static_cast<int>((g.to >> (4 * i)) & 15u));
       if (src == dst) continue;

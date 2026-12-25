@@ -16,6 +16,7 @@ xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shar
 xenithium_test(muse_glimmer LIBS xenithium_model)  # muse_glimmer: config parse, layer pattern, arch selection, tensor roles
 xenithium_test(muse-math)  # host contract for the Muse math: norms, weightless q/k scale, NEOX RoPE, gate, softcap
 xenithium_test(muse-vision LIBS xenithium_model)  # Muse vision config + preprocessing tables (resize, grid embed, windows, rope, merge)
+xenithium_test(muse-cpu-kernels LIBS xenithium_pack)  # host CPU kernels: Muse prep / int8-fast attention + packed W4A16 rows / swiglu
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)

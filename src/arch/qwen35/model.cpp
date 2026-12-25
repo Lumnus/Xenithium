@@ -337,7 +337,7 @@ ModelStepBytes model_step_bytes(const Config &cfg, const ModelOptions &opt, cons
   const size_t R = static_cast<size_t>(dims.rows_cap), H = static_cast<size_t>(cfg.hidden), NS = static_cast<size_t>(dims.slots);
   const GdnSlotElems e = gdn_slot_elems(gdn, card, dims.seg_rows);
   const bool has_gdn = !gdn.layers.empty();  // (arch llama: no GDN layer)
-  const bool tree = dims.seg_rows >= k::kGdnMaxRows && has_gdn;  // the tree steps' scratch (8- / 16-row verifies)
+  const bool tree = dims.seg_rows >= k::kGdnMaxRows;  // the tree steps' scratch (8- / 16-row verifies; attention-only arches too)
   const bool select = opt.attn_select > 0, self_select = select && opt.select_self > 0;  // page selection, select_self
   const size_t hkv = static_cast<size_t>(as.hkv()), segs = static_cast<size_t>(k::kSegs16);
   const size_t attn_layers = static_cast<size_t>(std::count(cfg.full_attention.begin(), cfg.full_attention.end(), true));
@@ -522,7 +522,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
       throw std::invalid_argument("qwen35 model: resume_align needs the library GEMMs from " + std::to_string(kPfResumeRows) + " rows or fewer (w4a16_pf_set_onednn_rows)");
   }
   // flint's tree verify needs a KV move the rings lack; Muse's group-16 heads are outside the tree kernel's groups
-  if ((flint || muse) && opt.dflash_tree > 0)
+  if (flint && opt.dflash_tree > 0)
     throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
   apply_arch_options(llama, flint);
   const int C = static_cast<int>(fab.size());
@@ -2292,7 +2292,7 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
           gs.select_slots = cd.sel_slots + attn_row * static_cast<size_t>(slots()) * hkv;
           asc.sel_key = cd.sel_keys + attn_row * k::kSegs16 * hkv * k::kGqaSelPagesMax;
         }
-        gs.attn_pf = sopt_.attn_pf, gs.attn_grf = sopt_.attn_grf;
+        gs.attn_pf = sopt_.attn_pf, gs.attn_grf = sopt_.attn_grf, gs.attn_rows = sopt_.attn_rows;
         gs.tree = tree_attn_;
         k::GqaShape ash = attn_.shape_of(static_cast<int>(c), l);
         ash.dec_qk = sopt_.attn_qk, ash.dec_p_lo = sopt_.attn_p_lo;  // the decode attention numerics

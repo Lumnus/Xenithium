@@ -1720,6 +1720,91 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
   free_card(f, cd);
 }
 
+// Ring KV move: a 4-page ring (the Muse sliding layers' layout) at p0 4090 so the accepted path crosses the wrap;
+// gqa_kv_move and gqa_kv_move_many must copy the source rows' K / V bytes and scales to the destination slots.
+void test_ring_kv_move(xenithium::Fabric &f, const Model &m, k::QsaKv kv) {
+  const std::string label = std::string("ring KV move, ") + kv_name(kv) + " KV:";
+  const int cap = 4608, ring = 4, p0 = 4090;
+  const auto rope = k::qsa_rope_table(cap, 64, 1e7, k::QsaYarn{});
+  Card cd = make_card(f, 0, m, kv, 1, cap, rope);
+  cd.c.slot_pages = ring;
+  cd.c.ring_pages = ring;
+  const auto &s = cd.s;
+  const int hkv = s.hkv(), krow = s.head_dim * s.kv_elem(), vrow = s.v_row_bytes();
+  const int vsc = s.v_scale_bytes() / 4;
+  auto slot_of = [&](int p, int h) {
+    const int page = (p / 64) % ring;
+    return (static_cast<size_t>(page) * hkv + h) * 64 + p % 64;
+  };
+  k::GqaMove mv;
+  mv.n = 3;
+  mv.from[0] = 2, mv.to[0] = 0;
+  mv.from[1] = 4, mv.to[1] = 1;
+  mv.from[2] = 7, mv.to[2] = 3;
+  std::vector<std::vector<uint8_t>> kpat(8 * hkv), vpat(8 * hkv);
+  std::vector<float> kspat(8 * hkv), vspat(8 * hkv);
+  for (int r = 0; r < 8; ++r) {
+    for (int h = 0; h < hkv; ++h) {
+      const size_t sl = slot_of(p0 + r, h);
+      auto &kp = kpat[static_cast<size_t>(r) * hkv + h];
+      auto &vp = vpat[static_cast<size_t>(r) * hkv + h];
+      kp.resize(krow);
+      vp.resize(vrow);
+      for (int b = 0; b < krow; ++b) kp[static_cast<size_t>(b)] = static_cast<uint8_t>((r * 37 + h * 11 + b * 5 + 1) & 0xff);
+      for (int b = 0; b < vrow; ++b) vp[static_cast<size_t>(b)] = static_cast<uint8_t>((r * 53 + h * 7 + b * 3 + 9) & 0xff);
+      kspat[static_cast<size_t>(r) * hkv + h] = 0.5f + r * 0.25f + h * 0.125f;
+      vspat[static_cast<size_t>(r) * hkv + h] = 0.75f + r * 0.5f + h * 0.25f;
+      cd.q->memcpy(cd.c.k + sl * krow, kp.data(), krow);
+      cd.q->memcpy(cd.c.v + sl * vrow, vp.data(), vrow);
+      cd.q->memcpy(cd.c.ks + sl, &kspat[static_cast<size_t>(r) * hkv + h], 4);
+      cd.q->memcpy(cd.c.vs + sl * vsc, &vspat[static_cast<size_t>(r) * hkv + h], 4);
+    }
+  }
+  cd.q->wait();
+  auto check = [&](bool many) {
+    for (int i = 0; i < mv.n; ++i)
+      for (int h = 0; h < hkv; ++h) {
+        const size_t dsl = slot_of(p0 + mv.to[i], h), ssl = slot_of(p0 + mv.from[i], h);
+        const int r = mv.from[i];
+        const auto dk = rd(*cd.q, cd.c.k + dsl * krow, krow);
+        const auto dv = rd(*cd.q, cd.c.v + dsl * vrow, vrow);
+        const auto dks = rd(*cd.q, cd.c.ks + dsl, 1);
+        const auto dvs = rd(*cd.q, cd.c.vs + dsl * vsc, 1);
+        const auto &kp = kpat[static_cast<size_t>(r) * hkv + h];
+        const auto &vp = vpat[static_cast<size_t>(r) * hkv + h];
+        bool ok = std::equal(dk.begin(), dk.end(), kp.begin()) && std::equal(dv.begin(), dv.end(), vp.begin());
+        if (kv != k::QsaKv::bf16)
+          ok = ok && dks[0] == kspat[static_cast<size_t>(r) * hkv + h] && dvs[0] == vspat[static_cast<size_t>(r) * hkv + h];
+        (void)ssl;
+        if (!ok) {
+          std::printf("  %s row %d -> %d head %d differs\n", many ? "many" : "one", mv.from[i], mv.to[i], h);
+          return false;
+        }
+      }
+    return true;
+  };
+  k::gqa_kv_move(*cd.q, s, &cd.c, 1, 0, p0, mv).wait();
+  const bool one = check(false);
+  // reset the destination rows, then the batched form
+  std::vector<uint8_t> zk(krow, 0), zv(vrow, 0);
+  const float zf = 0.f;
+  for (int i = 0; i < mv.n; ++i)
+    for (int h = 0; h < hkv; ++h) {
+      const size_t dsl = slot_of(p0 + mv.to[i], h);
+      cd.q->memcpy(cd.c.k + dsl * krow, zk.data(), krow);
+      cd.q->memcpy(cd.c.v + dsl * vrow, zv.data(), vrow);
+      cd.q->memcpy(cd.c.ks + dsl, &zf, 4);
+      cd.q->memcpy(cd.c.vs + dsl * vsc, &zf, 4);
+    }
+  cd.q->wait();
+  k::GqaMoveSeg seg;
+  seg.slot = 0, seg.p0 = p0, seg.mv = mv;
+  k::gqa_kv_move_many(*cd.q, s, &cd.c, 1, &seg, 1).wait();
+  const bool batched = check(true);
+  expect(one && batched, label + " gqa_kv_move and gqa_kv_move_many on a 4-page ring across the wrap == the source rows, bit for bit");
+  free_card(f, cd);
+}
+
 // The decode fa body (gqa_attn_fa_decode), which `auto` takes for a step's one segment past gqa.cpp's kDfa*
 // thresholds: a chain of 9+ rows from 1,024 tokens of context or of 5+ rows from 4,096, a DDTree of 12+ rows. It
 // reads K / V in the mode's numerics (int8 q.k for dec_qk 1, P lo where the mode keeps it; dec_qk 2's hi + lo q codes
@@ -2073,6 +2158,8 @@ int main(int argc, char **argv) {
     test_tree(f, m6, k::QsaKv::i8, 0, false, "fast");
     test_tree(f, m6, k::QsaKv::bf16, 0, false, "fast");
     test_tree(f, m6, k::QsaKv::i8v4, 1, false, "int8-fast");
+    test_ring_kv_move(f, m6, k::QsaKv::i8);
+    test_ring_kv_move(f, m6, k::QsaKv::bf16);
     for (const DecodeFaMode &md : kDecodeFaModes) test_decode_fa(f, m6, k::QsaKv::i8, md);
     test_tree_v4_partial_permuted(f, m6, 0, true, "exact");
     test_tree_v4_partial_permuted(f, m6, 1, false, "int8-fast");
