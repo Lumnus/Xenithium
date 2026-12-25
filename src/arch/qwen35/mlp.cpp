@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 
 namespace xenithium::arch::qwen35 {
@@ -230,8 +231,17 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
       const kernels::PairSplitSend &sd = *send[c];
       const int card = static_cast<int>(c);
       const kernels::RowRange peer = kernels::pair_split_owner_rows(*sd.sp, 1 - card, m), own = kernels::pair_split_owner_rows(*sd.sp, card, m);
-      if (peer.rows() > 0) down(peer.lo, peer.rows());
-      sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq);
+      if (cfg_.muse) {  // in pieces (measured on it), the first copy beside the next piece's GEMM
+        const int pieces = kernels::pair_split_send_pieces(peer.rows(), kernels::w4a16_pf_onednn() > 0 ? kernels::w4a16_pf_onednn_rows() : 0);
+        for (int i = 0; i < pieces; ++i) {
+          const kernels::RowRange rr = kernels::pair_split_send_piece_rows(peer, i, pieces);
+          if (rr.rows() > 0) down(rr.lo, rr.rows());
+          sent_[c] = kernels::pair_split_send_piece(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq, rr);
+        }
+      } else {
+        if (peer.rows() > 0) down(peer.lo, peer.rows());
+        sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq);
+      }
       if (own.rows() > 0) ev_[c].down = down(own.lo, own.rows());
     } else {
       ev_[c].down = down(0, m);

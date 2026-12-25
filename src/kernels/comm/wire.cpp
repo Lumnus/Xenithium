@@ -348,15 +348,24 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
     }
     return e;
   }
+  return pair_split_send_piece(q, side, card, m, n, part, sp, seq, pair_split_owner_rows(sp, 1 - card, m));
+}
+
+sycl::event pair_split_send_piece(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq, RowRange r) {
+  check_split(m, n, sp);
+  if (seq == 0 || seq >= kPairSplitSeqs || (side && !sp.seq_tab)) throw std::invalid_argument("pair_split_send: seq / its table");
+  if (sp.cards != 2) throw std::invalid_argument("pair_split_send_piece: two cards");
   const RowRange peer = pair_split_owner_rows(sp, 1 - card, m);
-  const int lo = peer.lo, hi = peer.hi;
+  const int lo = r.lo, hi = r.hi;
+  if (lo < peer.lo || hi < lo || hi > peer.hi) throw std::invalid_argument("pair_split_send_piece: rows outside the peer's");
+  const size_t at = static_cast<size_t>(lo - peer.lo) * n;  // the piece in the stage and in the peer's recv
   sycl::queue &cq = side ? *side : q;
   sycl::event e;
   if (side && !(sp.bf16 && hi > lo)) side->ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});  // after everything on q so far
   if (sp.bf16 && hi > lo) {  // the peer's rows as bf16 into the stage first (on q, after their producer), then half the bytes
     const size_t items = static_cast<size_t>(hi - lo) * n / (4 * kCols);  // 256 columns per item (n % 256 == 0: check_split)
     const float *src = part + static_cast<size_t>(lo) * n;
-    bf16 *st = sp.stage;
+    bf16 *st = sp.stage + at;
     const sycl::event cv = q.parallel_for<PairSendBf16K>(sycl::nd_range<1>(items, items % 16 == 0 ? 16 : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       const size_t base = it.get_global_id(0) * (4 * kCols);
       esimd::simd<float, kCols> v[4];
@@ -372,11 +381,11 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
   }
   if (hi > lo) {
     if (sp.bf16)
-      e = cq.memcpy(sp.peer_recv, sp.stage, static_cast<size_t>(hi - lo) * n * 2);
+      e = cq.memcpy(reinterpret_cast<bf16 *>(sp.peer_recv) + at, sp.stage + at, static_cast<size_t>(hi - lo) * n * 2);
     else
-      e = cq.memcpy(sp.peer_recv, part + static_cast<size_t>(lo) * n, static_cast<size_t>(hi - lo) * n * 4);
+      e = cq.memcpy(sp.peer_recv + at, part + static_cast<size_t>(lo) * n, static_cast<size_t>(hi - lo) * n * 4);
   }
-  flag_after(cq, sp.peer_flags + kPairSplitRecvWord, seq, side != nullptr, sp.seq_tab);
+  if (hi == peer.hi) flag_after(cq, sp.peer_flags + kPairSplitRecvWord, seq, side != nullptr, sp.seq_tab);
   return e;
 }
 

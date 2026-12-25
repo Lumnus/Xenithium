@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/math.hpp>
 
+#include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/util/env.hpp"
@@ -1283,6 +1285,12 @@ sycl::event gqa_attn_sdpa(sycl::queue &q, const GqaShape &s, int m, int pos0, co
   return sdpa_gate(q, m, hq, sc.sdpa_o, y, ldy, attn);
 }
 
+namespace {
+// gqa_rows_o; attend: null, or the attention of rows [lo, hi) into sc.attn, run ahead of each o GEMM
+GqaEvents rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
+                 bf16 *out, const std::function<void(int, int)> &attend);
+}  // namespace
+
 GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                    const int32_t *pos4, int pos0, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity, bf16 *out, int attn,
                    int rows_per_group, bool p_lo, int qk, const GqaRowsSelect &select, const GqaTrainedPrefill *trained) {
@@ -1312,7 +1320,7 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
     if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, m, x, w, sc.y);  // before the norms / rope
   }
   const GqaScratch all{sc.y, sc.q, sc.part, sc.attn, sc.partial};
-  e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, all);
+  if (!sc.prep_ready) e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, all);
   if (c.kmin) gqa_bounds_range(q, s, c, pos0, m);  // the chunk's pages' key bounds
   const bool fl = s.head_dim == 128 && (s.grp() == 8 || s.grp() == 16);  // arch flint (grp 8) / Muse (grp 16): the fa body takes the window / ring
   if (block && (s.window > 0 || w.sinks) && !(fl && attn == kGqaAttnFa))
@@ -1326,7 +1334,18 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
     gqa_select_rows(q, s, m, pos0, gqa_attn_fa_rows(s, rows_per_group), c, sc.q, select, sc.sel);
     page_sets = &sc.sel;
   }
-  if (attn == kGqaAttnSdpa) e.attn = e.merge = gqa_attn_sdpa(q, s, m, pos0, c, sc.y, ldy, sc.q, sc.attn, sc);
+  // arch muse_glimmer, the o projection sent (rows_o): the fa body runs per row range, the peer's rows first, so their copy
+  // starts before the card attends its own. A row's bits do not depend on the rows it shares a work-group with, as the
+  // position words are per 4 rows a range starts at a multiple of 4.
+  std::function<void(int, int)> attend;
+  if (attn == kGqaAttnFa && s.muse && !trained && !page_sets && !sc.o_later && wire && wire->split && wire->send && !(w.lora && w.lora->o.present()) &&
+      pair_split_owner_rows(*wire->send->sp, 0, m).hi % 4 == 0)
+    attend = [&](int lo, int hi) {
+      e.attn = e.merge = gqa_attn_fa(q, s, hi - lo, c, pos4 + lo / 4, sc.y + static_cast<size_t>(lo) * ldy, ldy, sc.q + static_cast<size_t>(lo) * hq * s.head_dim,
+                                     sc.attn + static_cast<size_t>(lo) * ok, rows_per_group, p_lo, qk, fl ? w.sinks : nullptr);
+    };
+  if (attend) {
+  } else if (attn == kGqaAttnSdpa) e.attn = e.merge = gqa_attn_sdpa(q, s, m, pos0, c, sc.y, ldy, sc.q, sc.attn, sc);
   else if (attn == kGqaAttnFa) {
     e.attn = e.merge = trained ? gqa_attn_fa_trained(q, s, m, c, pos4, sc.y, ldy, sc.q, sc.attn, *trained)
                                : gqa_attn_fa(q, s, m, c, pos4, sc.y, ldy, sc.q, sc.attn, rows_per_group, p_lo, qk, fl ? w.sinks : nullptr, page_sets);
@@ -1345,26 +1364,51 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
     e.merge = merge(q, s, rows, ldy, sw, v);
   }
   if (sc.o_later) return e;  // the caller runs gqa_rows_o over the rows of several calls
-  const GqaEvents t = gqa_rows_o(q, s, m, w, sc, wire, wire_parity, out);
+  const GqaEvents t = rows_o(q, s, m, w, sc, wire, wire_parity, out, attend);
   e.o = t.o, e.send = t.send, e.reduce = t.reduce;
   return e;
 }
 
+sycl::event gqa_prep_rows(sycl::queue &q, const GqaShape &s, int lo, int hi, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
+                          const int32_t *pos4, const GqaRowsScratch &sc) {
+  if (lo < 0 || hi <= lo || lo % 4) throw std::invalid_argument("gqa_prep_rows: rows [lo, hi) from a multiple of 4");
+  const size_t r0 = static_cast<size_t>(lo);
+  GqaShape sh = s;
+  if (s.rope_rows) sh.rope_rows = s.rope_rows + r0 * s.rot;
+  return prep_kv(q, sh, hi - lo, w, c, rope, SegW{pos4 + lo / 4, 0, 0}, GqaScratch{sc.y + r0 * w.qkv.n, sc.q + r0 * s.hq() * s.head_dim, sc.part, sc.attn, sc.partial});
+}
+
 GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
                      bf16 *out) {
+  return rows_o(q, s, m, w, sc, wire, wire_parity, out, {});
+}
+
+namespace {
+GqaEvents rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, const GqaRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
+                 bf16 *out, const std::function<void(int, int)> &attend) {
   if (m < 1) throw std::invalid_argument("gqa_rows_o: rows");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gqa_rows_o: a wire is needed exactly with two cards");
   const int ok = s.o_k();
   GqaEvents e;
   const bool o_lora = w.lora && w.lora->o.present();
   auto o_gemm = [&](int lo, int rows) {
+    if (attend) attend(lo, lo + rows);
     return w4a16_gemm_pf(q, rows, sc.attn + static_cast<size_t>(lo) * ok, ok, w.o.w, w.o.scales, sc.partial + static_cast<size_t>(lo) * s.hidden, s.hidden,
                          w.o.n, w.o.k);
   };
   if (wire && wire->split && wire->send && !o_lora) {  // the peer's rows first, their copy beside the own rows (a LoRA o: the plain sum)
     const RowRange peer = pair_split_owner_rows(*wire->send->sp, 1 - s.card, m), own = pair_split_owner_rows(*wire->send->sp, s.card, m);
-    if (peer.rows() > 0) o_gemm(peer.lo, peer.rows());
-    e.send = pair_split_send(q, wire->send->side, s.card, m, s.hidden, sc.partial, *wire->send->sp, wire->send->seq);
+    if (attend) {
+      const int pieces = pair_split_send_pieces(peer.rows(), w4a16_pf_onednn() > 0 ? w4a16_pf_onednn_rows() : 0);
+      for (int i = 0; i < pieces; ++i) {
+        const RowRange r = pair_split_send_piece_rows(peer, i, pieces);
+        if (r.rows() > 0) o_gemm(r.lo, r.rows());
+        e.send = pair_split_send_piece(q, wire->send->side, s.card, m, s.hidden, sc.partial, *wire->send->sp, wire->send->seq, r);
+      }
+    } else {
+      if (peer.rows() > 0) o_gemm(peer.lo, peer.rows());
+      e.send = pair_split_send(q, wire->send->side, s.card, m, s.hidden, sc.partial, *wire->send->sp, wire->send->seq);
+    }
     if (own.rows() > 0) e.o = o_gemm(own.lo, own.rows());
   } else {
     e.o = o_gemm(0, m);
@@ -1373,5 +1417,6 @@ GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights 
   if (!wire || !wire->split) e.reduce = pair_reduce_rows(q, m, s.hidden, sc.partial, wire, wire_parity, out);  // split: the caller sums sc.partial
   return e;
 }
+}  // namespace
 
 }  // namespace xenithium::kernels

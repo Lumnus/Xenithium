@@ -480,6 +480,31 @@ void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
                   sliding ? "sliding" : "full", qk, m, pos0, differ, nan);
     expect(differ == 0 && nan == 0, lab);
   }
+  {  // the prep and the attention in two row ranges, the later first (a two-card prompt call), over the rows another x left
+    const int cut = m / 8 * 4, ok = r.s.o_k(), ldy = r.s.qkv_n();
+    const auto a = rows(0, false, 1);
+    std::vector<float> y(static_cast<size_t>(m) * ldy);
+    cx.q.memcpy(y.data(), sc.y, y.size() * 4).wait();
+    std::vector<bf16> neg(xh.size());
+    for (size_t i = 0; i < neg.size(); ++i) neg[i] = -xh[i];
+    cx.q.memcpy(x, neg.data(), neg.size() * 2).wait();
+    rows(0, false, 1);
+    cx.q.memcpy(sc.y, y.data(), y.size() * 4).wait();
+    std::vector<int32_t> p4((m + 3) / 4);
+    for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + 4 * static_cast<int>(i);
+    cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
+    r.c.slot_pages = 0;
+    for (const auto &[lo, hi] : {std::pair{cut, m}, std::pair{0, cut}}) k::gqa_prep_rows(cx.q, r.s, lo, hi, r.w, r.c, r.rope, dp4, sc);
+    for (const auto &[lo, hi] : {std::pair{cut, m}, std::pair{0, cut}})
+      k::gqa_attn_fa(cx.q, r.s, hi - lo, r.c, dp4 + lo / 4, sc.y + static_cast<size_t>(lo) * ldy, ldy, sc.q + static_cast<size_t>(lo) * ok,
+                     sc.attn + static_cast<size_t>(lo) * ok, 0, false, 1);
+    cx.q.wait_and_throw();
+    r.c.slot_pages = slot_pages;
+    std::vector<uint16_t> b(a.size());
+    cx.q.memcpy(b.data(), sc.attn, b.size() * 2).wait();
+    expect(a == b, std::string("group 16 ") + (sliding ? "sliding" : "full") + " prep and fa body: " + std::to_string(m) + " rows at " + std::to_string(pos0) +
+                       " in two ranges, the later first == one call bit for bit");
+  }
   const int p = pos0 + m;
   for (const bool fast : {false, true}) {
     r.s.dec_qk = fast ? 1 : 0, r.s.dec_p_lo = !fast;

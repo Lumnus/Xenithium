@@ -3555,6 +3555,8 @@ bool Model::pf_step(int layers) {
     // part other bits where only the whole call reaches the threshold. (Profiled whole calls drain every sum themselves.)
     const bool part_in = l == l0 && l > 0 && defer && !pr;
     const bool pre_in = (pend_in != 0 || part_in) && rows_mode && (!full || !opt_.prefill_attn_slices);
+    // arch muse_glimmer: each part's prep too, so the card's own rows are in the KV cache before it waits for the peer's
+    const bool prep_early = cfg_.muse && pre_in && full && !multi && k::pair_split_owner_rows(cards_[0]->pf_split, 0, m).hi % 4 == 0;
     for (size_t c = 0; c < C; ++c) {
       Card &cd = *cards_[c];
       auto &q = fab_.compute(c);
@@ -3565,6 +3567,11 @@ bool Model::pf_step(int layers) {
           k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n, w.qkv.n,
                            w.qkv.n, w.qkv.k);
           k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n);
+          if (prep_early) {
+            k::GqaShape as = attn_.shape_of(static_cast<int>(c), l);
+            if (pf_.rope_rows) as.rope_rows = cd.pf_rope;
+            k::gqa_prep_rows(q, as, lo, hi, w, kv_view(cd.kv[l], slot_), cd.rope, cd.pf_pos, cd.pf_gqa);
+          }
         };
       } else if (pre_in) {
         const k::GdnWeights &w = gdn_.w[c][l];
@@ -3610,6 +3617,7 @@ bool Model::pf_step(int layers) {
         pw.send = send_of(c);
         k::GqaRowsScratch sc = cd.pf_gqa;
         sc.qkv_ready = pre_in;
+        sc.prep_ready = prep_early;
         k::GqaShape ash = attn_.shape_of(static_cast<int>(c), l);
         if (pf_.rope_rows) ash.rope_rows = cd.pf_rope;  // the chunk's M-RoPE rows
         if (multi) {  // q|k|v and o over all rows, the K / V writes and the attention per segment
@@ -3950,18 +3958,24 @@ bool Model::pf_step(int layers) {
       Card &cd = *cards_[c];
       lend[c] = DFlash::Lend{cd.pf_mix, cd.pf_xn, cd.pf_gqa.partial, cd.pf_gqa.y, C > 1 ? &cd.pf_wire : nullptr};
     }
+    // A row lands in its position's ring slot, so of a run longer than the ring only the last ring_tokens() rows stay
+    const int ring = dflash_->ring_tokens();
+    auto ctx = [&](int rows, int64_t p0, int row0) {
+      const int skip = std::max(rows - ring, 0);
+      dflash_->prefill_ctx(rows - skip, p0 + skip, slot_, lend, pf_parity_, row0 + skip);
+    };
     if (snap >= 0) {  // the context below snap, its rings into the capture, then the rest
       const int m1 = static_cast<int>(snap - pos_);
-      dflash_->prefill_ctx(m1, pos_, slot_, lend, pf_parity_);
+      ctx(m1, pos_, 0);
       pf_parity_ ^= 1;
       for (size_t c = 0; c < C; ++c) {
         size_t oc = 0;
         for (int l : gdn_.layers) oc += cards_[c]->gdn[static_cast<size_t>(l)].slot_S * 4 + cards_[c]->gdn[static_cast<size_t>(l)].slot_win * 2;
         dflash_->ring_copy(static_cast<int>(c), fab_.compute(c), slot_, static_cast<char *>(cap_buf_[c]) + oc, true);
       }
-      dflash_->prefill_ctx(m - m1, snap, slot_, lend, pf_parity_, m1);
+      ctx(m - m1, snap, m1);
     } else {
-      dflash_->prefill_ctx(m, pos_, slot_, lend, pf_parity_);
+      ctx(m, pos_, 0);
     }
     pf_parity_ ^= 1;
     mark(pf_prof_.head);

@@ -283,6 +283,21 @@ struct PairSplitSend {
   uint32_t seq = 0;
 };
 sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq);
+// Two cards: the same send in pieces, one call per piece as soon as its rows of part are on q: rows [r0, r1) of the
+// peer's (pair_split_owner_rows), ascending and without a gap. The piece that ends them raises the flag.
+sycl::event pair_split_send_piece(sycl::queue &q, sycl::queue *side, int card, int m, int n, const float *part, const PairSplit &sp, uint32_t seq, RowRange r);
+// How a producer cuts the peer's rows for it: at most kPairSplitSendPieces pieces of kPairSplitPieceRows rows or more, each
+// (but the last) a multiple of 64 rows. The first copy then starts while the GEMM of the next piece runs. gemm_rows: the
+// rows from which the piece's GEMM takes another route (w4a16_pf_onednn_rows; 0 = none), which no piece may fall under.
+inline constexpr int kPairSplitSendPieces = 2;
+inline constexpr int kPairSplitPieceRows = 1024;
+constexpr int pair_split_send_pieces(int rows, int gemm_rows) {
+  return rows >= kPairSplitSendPieces * kPairSplitPieceRows && gemm_rows <= kPairSplitPieceRows ? kPairSplitSendPieces : 1;
+}
+constexpr RowRange pair_split_send_piece_rows(RowRange peer, int i, int pieces) {
+  const int step = peer.rows() / pieces / 64 * 64;
+  return {peer.lo + i * step, i + 1 < pieces ? peer.lo + (i + 1) * step : peer.hi};
+}
 // Four cards: the order a card sends its copies (and its rows back) in; the sum's bits do not depend on it.
 inline int pair_split_send_order(int card, int k, int cards) { return (card + k) % cards; }  // k = 1 .. cards - 1
 // What pair_split_finish leaves in `out` on each card.
