@@ -47,7 +47,7 @@ HeadBytes Head::bytes_of(const Config &cfg, int cards, bool int8_copy, int rows)
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool int8_copy, int rows) : fab_(fab), rows_(rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("qwen35 head: rows 1..kRows");
   const int C = static_cast<int>(fab.size());
-  if (C > 2) throw std::runtime_error("qwen35 head: the pick wire pairs exactly two cards");
+  if (C > 2 && C != 4) throw std::runtime_error("qwen35 head: the pick wire pairs two cards or joins four (two hops)");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("qwen35 head: vocab does not split into 16-row tiles per card");
   hidden_ = cfg.hidden;
   vpc_ = card_vocab(cfg, C);
@@ -118,7 +118,8 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     q.memset(k.res, 0, bytes.res);
     q.memset(k.xn, 0, bytes.xn);
     if (C > 1) {
-      k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
+      k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
+      if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // hop 2: the other pair
       std::vector<uint32_t> empty(kPickWireInboxBytes / sizeof(uint32_t), kernels::kMailEmpty);
       q.memcpy(k.wire.inbox, empty.data(), kPickWireInboxBytes);
       q.memset(k.wire.step, 0, *bytes.wire_step);

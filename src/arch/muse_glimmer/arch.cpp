@@ -136,7 +136,9 @@ class Muse final : public model::Arch {
   model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     const auto &r = c_.runtime;
     const int64_t group = c_.w_group ? c_.w_group : 128;  // the BF16 source has no quantization_config yet
-    if (p.cards < 1 || r.q_heads % p.cards || r.kv_heads % p.cards || r.vocab % p.cards ||
+    // kv heads split over the cards, or (four cards, 2 kv heads) each held whole by the pair of cards whose q heads read it
+    const bool kv_split = p.cards >= 1 && r.kv_heads % p.cards == 0, kv_shared = p.cards > r.kv_heads && p.cards % r.kv_heads == 0;
+    if (p.cards < 1 || r.q_heads % p.cards || !(kv_split || kv_shared) || r.vocab % (16 * p.cards) ||
         r.inter % (static_cast<int64_t>(p.cards) * group))
       throw std::runtime_error("muse_glimmer budget: head / vocab / intermediate counts do not split over " +
                                std::to_string(p.cards) + " cards");
@@ -145,8 +147,8 @@ class Muse final : public model::Arch {
     model::Budget b;
     const double weights = static_cast<double>(ck.payload_bytes()) / p.cards;  // payload is already the whole checkpoint
     const int64_t kv_tokens = p.kv_tokens ? p.kv_tokens : p.context * p.seqs;
-    const double per_layer_token = 2.0 * r.kv_heads * r.head_dim * p.kv_bytes / p.cards +
-                                   (p.kv_bytes == 1 ? 2.0 * r.kv_heads * 4 / p.cards : 0.0);
+    const double kv_card = kv_split ? static_cast<double>(r.kv_heads) / p.cards : 1.0;  // kv heads on one card
+    const double per_layer_token = 2.0 * kv_card * r.head_dim * p.kv_bytes + (p.kv_bytes == 1 ? 2.0 * kv_card * 4 : 0.0);
     int sliding_layers = 0;
     for (int l = 0; l < r.layers; ++l)
       if (c_.sliding[static_cast<size_t>(l)]) ++sliding_layers;
@@ -204,6 +206,9 @@ class Muse final : public model::Arch {
       // q_proj (as qwen35 appends k / v) so the separate gate_proj needs no second GEMM or scratch area.
       add(L(l, "self_attn.q_proj.qweight"), S::Split::rows, S::Store::w4, Component::attention, l);
       append({L(l, "self_attn.k_proj.qweight"), L(l, "self_attn.v_proj.qweight"), L(l, "self_attn.gate_proj.qweight")});
+      // on more cards than kv heads (TP4) k and v go by kv head (cards 2h, 2h + 1: kv head h whole), the gate as q: the
+      // card's q heads
+      out.back().append_heads_each = {c_.runtime.kv_heads, c_.runtime.kv_heads, 0};
       add(L(l, "self_attn.o_proj.qweight"), S::Split::cols, S::Store::w4, Component::attention, l);
       add(L(l, "mlp.gate_proj.qweight"), S::Split::rows, S::Store::w4, Component::dense_mlp, l);
       append({L(l, "mlp.up_proj.qweight")});

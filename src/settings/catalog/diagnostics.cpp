@@ -147,15 +147,15 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_GRAPH_ROOM_MIB", .label = "Decode step graphs: VRAM room", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .needs = {Capability::dense_step},
      .hidden = true,
-     .brief = "Decode step graphs (XEN_STEP_GRAPHS 1): below this much free VRAM on the tighter card, each new step graph first drops 4 old ones. A "
-         "recording that fails drops all of them and runs that step without a graph.\n"
+     .brief = "Decode step graphs (XEN_STEP_GRAPHS 1) and the drafter's pass graphs: below this much free VRAM on the tighter card, each new graph "
+         "first drops 4 old ones of its kind. A step graph recording that fails drops all of them and runs that step without a graph.\n"
          "\n"
          "`empty`  128 MiB (the default)\n"
          "\n"
-         "Higher: + VRAM headroom for everything else. Takes: - fewer step graphs kept on tight cards.\n"
+         "Higher: + VRAM headroom for everything else. Takes: - fewer graphs kept on tight cards.\n"
          "Output: the same.",
-     .docs = "qwen35 step graphs: below this much free VRAM on the tighter card (default `128`), each new step graph first drops 4 old ones. A "
-        "recording that fails drops all of them and runs that step without a graph."},
+     .docs = "qwen35 step graphs and the drafter's pass graphs: below this much free VRAM on the tighter card (default `128`), each new graph first "
+        "drops 4 old ones of its kind. A step graph recording that fails drops all of them and runs that step without a graph."},
     {.key = "XEN_REQ_LOG", .label = "Request log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one `REQ_DONE` log line per finished request with its slot, prompt and cached tokens, tokens generated, time to first "

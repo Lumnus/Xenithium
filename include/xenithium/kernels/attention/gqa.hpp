@@ -118,8 +118,16 @@ struct GqaShape {
   bool dec_exact() const { return dec_qk == 0 && dec_p_lo; }
   bool dec_int8_fast() const { return dec_qk == 1 && !dec_p_lo; }  // int8 q.k on the K codes, P hi only (the served auto)
   int hq() const { return q_heads / cards; }
-  int hkv() const { return kv_heads / cards; }
-  int grp() const { return q_heads / kv_heads; }
+  // This card's kv heads: kv_heads / cards, or with fewer kv heads than cards (arch muse_glimmer TP4: 2 kv heads over 4
+  // cards) the one kv head its q heads read, whole (cards c and c + 1 of a pair hold the same head).
+  int hkv() const { return kv_heads >= cards ? kv_heads / cards : 1; }
+  int grp() const { return hq() / hkv(); }  // this card's q heads per kv head (the model's group where kv_heads >= cards)
+  // the heads split over the cards: whole kv heads per card, or each kv head shared by cards / kv_heads cards that take
+  // equal parts of its q heads
+  bool heads_split() const {
+    return cards >= 1 && kv_heads > 0 && q_heads % kv_heads == 0 && q_heads % cards == 0 &&
+           (kv_heads % cards == 0 || (cards % kv_heads == 0 && (q_heads / kv_heads) % (cards / kv_heads) == 0));
+  }
   int q_n() const { return hq() * (gate && !muse ? 2 : 1) * head_dim; }  // q (| gate) per head
   int gate_off() const { return q_n() + 2 * hkv() * head_dim; }          // Muse: gate columns after k | v
   int qkv_n() const { return q_n() + 2 * hkv() * head_dim + (muse && gate ? hq() * head_dim : 0); }

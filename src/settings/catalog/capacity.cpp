@@ -78,7 +78,7 @@ constexpr Setting kEntries[] = {
      .brief = "How many cards the model runs on.\n"
          "\n"
          "`2`  two cards; they exchange sums every layer\n"
-         "`4`  cards 0-3 (nemochonk only)\n"
+         "`4`  cards 0-3 (nemochonk, muse_glimmer)\n"
          "`1`  one card (`XEN_CARD`); the other stays free for a second server\n"
          "\n"
          "Gives (2): + decode speed, + prompt reading speed, + KV pool.\n"

@@ -128,10 +128,16 @@ class Mlp {
   // Card c's fused gate|up + swiglu of rows [lo, lo + rows) of x (bf16 [.][H], x pointing at row 0) into h.
   void gate_up_rows(int c, int lo, int rows, const bf16 *x, const MlpWeights &w);
   const sycl::event &sent(int c) const { return sent_[static_cast<size_t>(c)]; }
-  const float *rows_part(int c) const { return rows_[static_cast<size_t>(c)].part; }
+  const float *rows_part(int c) const { return rows_[static_cast<size_t>(c)].part + static_cast<size_t>(rows_off_) * hidden_; }
+  // A prefill lane: run_rows' partial (and rows_part) start at row `rows` of the chunk scratch (h stays at row 0: it is
+  // read only inside run_rows). 0 = the call's own rows.
+  void set_rows_offset(int rows) { rows_off_ = rows; }
   const bf16 *rows_h(int c) const { return rows_[static_cast<size_t>(c)].h; }  // [rows_max][ipc(c)], after run_rows / gate_up_rows
   void wait();
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }
+ private:
+  int rows_off_ = 0;
+ public:
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }
   int hidden() const { return hidden_; }
   // The intermediate columns card c holds, and the load's table.

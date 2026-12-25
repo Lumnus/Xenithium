@@ -43,19 +43,21 @@ namespace xenithium::arch::qwen35 {
 
 namespace {
 
-// The cards these archs run on: --tp 1 one, else two (serve::cards_for refuses --tp 4 here, qwen38's).
-int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
+// The cards these archs run on: --tp 1 one, --tp 4 four (arch muse_glimmer only: serve::cards_for refuses it for the
+// others, and so does their settings profile), else two.
+int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : o.tp == 4 ? 4 : 2; }
 
 // The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off. What it
 // refuses is its settings profile's (src/arch/<id>/settings.cpp: serve::open_backend checks it first).
 serve::Options resolve(serve::Options o, std::string_view arch_id) {
   const bool llama = arch_id == "llama", flint = arch_id == "flint", muse = arch_id == "muse_glimmer";
   o.ple_read_ahead = false;  // (qwen38's n-gram table: these archs have none to read)
-  // Muse has no MTP layer: its block drafter runs alone, drafts chains (the tree verify is built for
-  // the dense 27B's heads, not group 16) over the whole lm_head. Without a drafter checkpoint it serves without drafts.
+  // Muse has no MTP layer: its block drafter runs alone, drafts chains (the tree verify's side rows are not
+  // window-aware, and 3 of 4 Muse layers slide: see the model's refusal) over the whole lm_head. Without a drafter
+  // checkpoint it serves without drafts.
   if (muse && o.drafter_model.empty()) o.drafter = 0;
   if (muse && o.drafter != 0 && !o.drafter_model.empty())
-    o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
+    o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
     o.drafter_mtp_from = 0, o.draft_vocab = 0;
   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
   const bool pf_attn_auto = o.prefill_attn == "auto";
@@ -485,7 +487,7 @@ class Backend final : public serve::Backend {
       lora_vram(o_, c, mo.mlp_columns, mo.prefill_chunk);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const bool pf_prof = util::env_flag("XEN_PF_PROFILE");  // diagnostic: profiling queues + the per-stage prefill times
-    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true), pf_prof);  // queue profiling only for XEN_PF_PROFILE
+    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true, muse), pf_prof);  // queue profiling only for XEN_PF_PROFILE
     mo.loader = loader_.get();
     mo.later_bytes = muse ? mvp.bytes : vp.bytes;  // the tower loads after the model: its VRAM stays free in the load's KV checks
     model_ = std::make_unique<Model>(*fab_, o_.model_dir, mo);
@@ -567,17 +569,17 @@ class Backend final : public serve::Backend {
   }
 
  private:
-  std::string gib_per_card() const {  // the KV bytes: "a / b GiB per card" (TP2) or "a GiB" (TP1)
-    char b[96];
-    if (model_->cards() > 1) std::snprintf(b, sizeof b, "%.2f / %.2f GiB per card", model_->kv_bytes(0) / 1073741824.0, model_->kv_bytes(1) / 1073741824.0);
-    else std::snprintf(b, sizeof b, "%.2f GiB", model_->kv_bytes(0) / 1073741824.0);
-    return b;
+  std::string gib_per_card() const {  // the KV bytes: "a / b GiB per card" (TP2, TP4: every card) or "a GiB" (TP1)
+    if (model_->cards() == 1) return std::format("{:.2f} GiB", model_->kv_bytes(0) / 1073741824.0);
+    std::string s;
+    for (int c = 0; c < model_->cards(); ++c) s += std::format("{}{:.2f}", c ? " / " : "", model_->kv_bytes(c) / 1073741824.0);
+    return s + " GiB per card";
   }
 
   void log_load() {
     Model &m = *model_;
     const std::string head_desc = o_.lm_head + (o_.lm_head == "int4-rescore" ? " (" + std::to_string(o_.lm_head_tiles) + " tiles)" : std::string()) + ", draft rows " + o_.draft_head;
-    const std::string tp_desc = o_.tp == 1 ? "TP1 on card " + std::to_string(o_.card) : "TP2, " + o_.wire + " wire";
+    const std::string tp_desc = o_.tp == 1 ? "TP1 on card " + std::to_string(o_.card) : "TP" + std::to_string(o_.tp) + ", " + o_.wire + " wire";
     std::string drafter = "no drafter";
     if (m.dflash())
       drafter = "DFlash 2 drafter " + m.dflash()->dir() + " (block " + std::to_string(m.dflash()->config().block) + ", draft vocabulary " +

@@ -44,7 +44,7 @@ sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const G
     throw std::invalid_argument("gqa_attn_seg_xl: groups of 1 / 2 / 4 / 8 rows");
   }
   if (!s.dec_exact()) {  // the decode attention numerics (grp 6, D 256; gqa_decode checked the shape)
-    if (s.grp() == 16 && s.head_dim == 128) {  // Muse's group 16 at 256 GRF: the served decode numerics on 1 / 2 / 4 rows
+    if (s.muse && s.grp() == 16 && s.head_dim == 128) {  // Muse's group 16 at 256 GRF: the served decode numerics on 1 / 2 / 4 rows
     // tree steps on int8-fast: the tree instance on 2- / 4-row groups (side rows in work-groups of their own)
     if (tree && i8 && s.dec_qk == 1 && !s.dec_p_lo && (rm == 2 || rm == 4)) {
       if (rm == 2) return attn_seg<QsaKv::i8, 16, 2, 1, false, 128, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
@@ -64,6 +64,8 @@ sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const G
 #undef XEN_MUSE
       throw std::invalid_argument("gqa_attn_seg_xl: Muse's decode attention numerics run groups of 1 / 2 / 4 rows");
     }
+    // (below: grp 6 at head_dim 256 only) Muse's 256-GRF instances are group 16; four cards (group 8) run the 128-GRF ones
+    if (s.muse) throw std::invalid_argument("gqa_attn_seg_xl: Muse's 256-GRF decode instances are built for group 16 (two cards)");
     // tree steps on int8-fast run the tree instance on the served row groups, as the exact
     // numerics below (side rows in work-groups of their own); the other modes keep the side rows' units in the row group
     if (tree && i8 && s.dec_qk == 1 && !s.dec_p_lo && (rm == 2 || rm == 4)) {

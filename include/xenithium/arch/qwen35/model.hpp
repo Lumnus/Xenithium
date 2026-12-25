@@ -152,6 +152,11 @@ struct ModelOptions {
   // ... and the consumer (the norm, then the mixer's qkvz / qkv or the MLP's gate|up GEMM) runs the card's own rows before
   // it waits for the peer's
   bool prefill_defer = true;
+  // Arch muse_glimmer on four cards, a call of 2 x kPfLaneRows+ rows: its rows as up to four lanes (as many as
+  // prefill_chunk holds), every lane's sum and norm, then every lane's mixer or MLP, on each card's queue, so the links
+  // carry one lane's partials and codes while the cards compute the others (needs prefill_defer; KV and scratch per
+  // card: the other lanes' split sum buffers)
+  bool prefill_lanes = true;
   bool prefill_fused_swiglu = true;  // MLP gate|up with swiglu in its epilogue (w4a16_gemm_pf_swiglu)
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
@@ -444,6 +449,7 @@ struct ModelRowsPathBytes {
   std::optional<size_t> sdpa, page_sets;  // the oneDNN attention's scratch, a page-selected prefill's page sets
   std::optional<size_t> split_recv, split_stage, split_seq_tab;  // TP2: the split sum
   std::optional<size_t> split_flags, wire_inbox;                 // TP2: the split's flags and the chunk sum, mailboxes
+  std::optional<size_t> lane_recv, lane_stage, lane_flags;       // the other prefill lanes' split sums, together (ModelOptions::prefill_lanes)
 };
 // Model's prefill chunk buffers on one card (bytes before the card_alloc_bytes floor).
 struct ModelPrefillBytes {
@@ -876,6 +882,8 @@ class Model {
   bool graph_step() const;
   void run_graph(int rows, int seg_rows, int pb = -1);  // pb = the step's attention bound (bucketed); -1 = cap
   int graphs_recorded() const;
+  // decode step graphs wanted: XEN_STEP_GRAPHS when set, else on for arch muse_glimmer on four cards
+  static bool step_graphs_wanted(const Config &cfg, int cards);
   // one sequence's host state; pos_ .. pf_last_row_ below mirror the current slot's (save_seq / load_seq)
   struct Seq {
     int64_t pos = 0;
@@ -925,16 +933,20 @@ class Model {
   // proj(lo, hi) of them (the consumer's first GEMM in row parts), the wait for the peer's rows, then the rest likewise
   //. Without pend every row is normed first, then proj runs over the same row parts (a call's later part: pf_step).
   // codes_only: xn's only readers are W4A8 GEMMs (the norm writes its codes, not its bf16 values; pf_codes_only)
-  // mode (with pend; the sum finished as SplitRows::owner, nothing copied back): owner = the card norms its own rows only
-  // and shares their codes (the peer's arrive the same way; needs codes_only), so the residual's peer rows go stale on
-  // this card; restore = the card norms its own rows, shares their residual, then norms the peer's rows from theirs.
+  // mode (with pend; the sum finished as SplitRows::owner, nothing copied back; two or four cards): owner = the card
+  // norms its own rows only and shares their codes (the other cards' arrive the same way; needs codes_only), so the
+  // residual's other rows go stale on this card; restore = the card norms its own rows, shares their residual, then
+  // norms the other rows from theirs.
   enum class PfNorm : uint8_t { both, owner, restore };
+  // phase (owner / restore): own = the card's own rows and their share only, rest = everything after them (the caller
+  // runs own on every card first: a card's wait for the others' shares never waits on the host submitting them).
+  enum class PfPhase : uint8_t { all, own, rest };
   // post: the add's own norm (arch muse_glimmer), run with the add on whichever rows it is final (after pend for the peer's)
   void pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj = {}, bool codes_only = false,
-               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {});
+               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {}, PfPhase phase = PfPhase::all);
   bool pf_codes_only(int m) const;
-  void pf_wait_pending();  // both cards wait for a pending split sum's peer rows
-  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other card (two cards)
+  void pf_wait_pending();  // every card waits for a pending split sum's other rows
+  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on every other card
 
   Fabric &fab_;
   Config cfg_;
@@ -989,12 +1001,13 @@ class Model {
   void close_pages(std::span<const int64_t> pos_before);
   bool pf_committed_ = false;
   uint32_t pf_seq_ = 0;   // pair_split_rows sequence numbers
+  std::array<uint32_t, 3> pf_seq_lane_{};  // the other prefill lanes' (their own flag lines: Card::pf_split_lane)
   uint32_t pend_seq_ = 0; // a split sum whose peer rows the consumer has not waited for yet (0: none)
   double load_s_ = 0;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<trained_qsa::Device> trained_qsa3_;  // optional trained index bank
   int trained_qsa_prefill_min_ = 0;
-  std::array<uint64_t,2> trained_prefill_reported_{};
+  std::array<uint64_t, 4> trained_prefill_reported_{};  // [card] (up to four: muse_glimmer TP4)
   std::vector<int> trained_qsa_layer_;  // model layer -> bank index; -1 is stock dispatch
   static constexpr int kTrainedQsaShort=8192;
   std::vector<int64_t> qsa_covered_;  // contiguous logical token count; -1 means disabled/incomplete

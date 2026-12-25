@@ -3,6 +3,7 @@
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/muse_glimmer/vision_device.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 
 #include <algorithm>
@@ -75,7 +76,7 @@ void StepModelAdapter::row_logprobs(int rows, const int32_t *targets, int top_n,
   const int C = m_.cards();
   for (int r = 0; r < rows; ++r) {
     if (targets[r] < 0) continue;
-    core::Sampler::LpPart parts[2];
+    core::Sampler::LpPart parts[kernels::kWireCardsMax];  // [card] (TP4: four vocabulary parts)
     for (int c = 0; c < C; ++c) {
       const float *x = lp_rec_.data() + (static_cast<size_t>(c) * rows + r) * kernels::kLpRec;
       auto &p = parts[c];

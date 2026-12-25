@@ -51,6 +51,10 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
 
+namespace xenithium::l0 {
+class Loader;
+}
+
 namespace xenithium::arch {
 
 struct DFlashConfig {
@@ -117,6 +121,10 @@ struct DFlashOptions {
   int rows = 0;  // block rows a pass holds (0 = kRows; the target's step rows, 16 unless 32-row steps)
   int prefill_rows = 2048;  // most prompt rows one prefill chunk captures features for
   bool profile = false;     // pass(): wait on both cards after every stage and add its wall time to stage_ms() (diagnostic)
+  bool step_graphs = false; // the target replays recorded decode step graphs (they share the pass graphs' VRAM: fewer kept)
+  // the cards' free VRAM (sysman): with it, the pass graphs keep the step graphs' floor (XEN_GRAPH_ROOM_MIB), each new
+  // graph first dropping 4 old ones under it on the tighter card. Null: the cap alone.
+  const l0::Loader *loader = nullptr;
   // A context-only pass (block_rows 0: no drafts, e.g. at depth 0 with many streams) only stashes its feature rows, up
   // to this many per slot; settle() runs them as one many-row context pass (prefill_ctx's kernels) before anything reads
   // the slot's ring (a drafting pass, a snapshot, a prefill). 0 = every pass runs.

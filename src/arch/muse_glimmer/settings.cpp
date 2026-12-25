@@ -17,6 +17,10 @@ bool bad_share(const st::View &v) {
   int num = 0, den = 1;
   return !serve::parse_page_share(v.get("XEN_PREFILL_SELECT_GROW"), num, den);
 }
+bool muse_select_tp4(const st::View &v) {
+  const std::string_view sel = v.get("XEN_PREFILL_SELECT");
+  return !sel.empty() && sel != "0" && v.get("XEN_TP") == "4";
+}
 }  // namespace
 
 st::Profile settings_profile(const model::ModelConfig *) {
@@ -28,6 +32,15 @@ st::Profile settings_profile(const model::ModelConfig *) {
   for (const auto *k : {"XEN_PREFILL_SELECT", "XEN_PREFILL_SELECT_GROW", "XEN_PREFILL_SELECT_RECENT"}) p.reads.push_back(k);
   p.reads.push_back("XEN_DRAFTER_INT4");  // the DFlash matrices run int4 on the W4A16 decode GEMMs
   qwen35::refuse_dense27_features(p);
+  // one, two or four cards (TP4: each pair of cards holds one of the 2 kv heads whole)
+  std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_TP"; });
+  // four cards replay the decode step graphs unless XEN_STEP_GRAPHS is 0 (qwen35 Model::step_graphs_wanted): their cap
+  // and room apply there with it unset too
+  for (st::Rule &r : p.rules)
+    if (r.id == "step-graphs.needs-switch") {
+      r.when = st::any_of({st::is("XEN_STEP_GRAPHS", "1"), st::is("XEN_GRAPHS", "0"), st::all_of({st::empty("XEN_STEP_GRAPHS"), st::is("XEN_TP", "4")})});
+      r.why = "needs XEN_STEP_GRAPHS 1 (four cards: unless 0)";
+    }
   // 32-row steps hold 16 streams, as on the 27B (llama and flint stop at 8: their steps hold 8 rows)
   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS"; });
   p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});
@@ -43,6 +56,8 @@ st::Profile settings_profile(const model::ModelConfig *) {
       {.id = "drafter.needs-block-drafter", .keys = {"XEN_DRAFTER"}, .when = st::set("XEN_DRAFTER_MODEL"),
        .why = "muse_glimmer has no MTP layer: needs a DFlash drafter (XEN_DRAFTER_MODEL)"},
       {.id = "mtp-depth.no-mtp-layer", .keys = {"XEN_MTP_DEPTH"}, .when = st::never(), .why = "no MTP layer"},
+      {.id = "page-select.muse-tp4", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SELECT", "XEN_TP"}, .custom = muse_select_tp4,
+       .why = "page-selected prefill on Muse is built for two cards (group 16 per card); four cards read every page"},
       {.id = "page-select.growth-needs-select", .keys = {"XEN_PREFILL_SELECT_GROW", "XEN_PREFILL_SELECT_RECENT"}, .when = selects(),
        .why = "needs the long-prompt page selection (XEN_PREFILL_SELECT)"},
       {.id = "page-select.growth-share", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SELECT_GROW"}, .custom = bad_share,

@@ -234,6 +234,7 @@ bool pf_key(const std::string &key, const std::string &val, q35::ModelOptions &o
   else if (key == "tier") o.rope_tier_reset = v;  // The YaRN tier reset starts sequences in (-1 = the last)
   else if (key == "send") o.prefill_send = v != 0;
   else if (key == "defer") o.prefill_defer = v != 0;
+  else if (key == "lanes") o.prefill_lanes = v != 0;
   else if (key == "fuse") o.prefill_fused_swiglu = v != 0;
   else if (key == "embed") o.prefill_embed_chunk = v != 0;
   else if (key == "chunk") o.prefill_chunk_run = v;
@@ -419,8 +420,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   }
   if (g_mtp_defer >= 0) mo.mtp_kv_defer = g_mtp_defer;
   const auto loader = xenithium::l0::Loader::open();
-  if (g_tp != 1 && g_tp != 2) throw std::runtime_error("model35: --tp 1 or 2");
-  xenithium::Fabric fab(loader, tp_devices("model35", false), g_queue_prof);
+  if (g_tp != 1 && g_tp != 2 && g_tp != 4) throw std::runtime_error("model35: --tp 1, 2 or 4 (arch muse_glimmer)");
+  xenithium::Fabric fab(loader, tp_devices("model35", true), g_queue_prof);  // (the model refuses four cards for the other arches)
   if (!g_queue_prof) std::printf("model35: --queue-prof 0: no event profiling on the queues (walls as served; profiled lines read 0)\n");
   mo.loader = &loader;
   q35_set_mlp_columns(mo, model, static_cast<int>(fab.size()));
@@ -429,7 +430,9 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   // "a / b" per card (TP2) or "a" (TP1), GiB
   auto per_card = [&](auto per) {
     char b[64];
-    if (C > 1) std::snprintf(b, sizeof b, "%.2f / %.2f GiB per card", per(0) / 1073741824.0, per(1) / 1073741824.0);
+    if (C == 4) std::snprintf(b, sizeof b, "%.2f / %.2f / %.2f / %.2f GiB per card", per(0) / 1073741824.0, per(1) / 1073741824.0, per(2) / 1073741824.0,
+                              per(3) / 1073741824.0);
+    else if (C > 1) std::snprintf(b, sizeof b, "%.2f / %.2f GiB per card", per(0) / 1073741824.0, per(1) / 1073741824.0);
     else std::snprintf(b, sizeof b, "%.2f GiB on one card (TP1)", per(0) / 1073741824.0);
     return std::string(b);
   };
@@ -444,7 +447,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   if (!step_opts.empty()) std::printf("model35: step options %s\n", step_opts.c_str());
   const auto &cfg = m.config();
   if (C > 1)
-    std::printf("model35: two-card sums in prefill: %s\n",
+    std::printf("model35: %s sums in prefill: %s\n", C == 4 ? "four-card" : "two-card",
                 pf_split ? ("split over the cards (pair_split_rows) from " + std::to_string(q35::kPfSplitMinRows) + " rows").c_str() : "chunk mailbox");
   else std::printf("model35: TP1 (one card): every matrix whole, no two-card sums\n");
   pf_attn = m.options().prefill_attn;  // as the model runs it (arch llama pins attention 0)

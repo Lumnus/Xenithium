@@ -138,6 +138,10 @@ struct DenseSpec {
   // QSA k / v: 2 kv heads); with fewer heads than cards, card c takes head c x append_heads / cards whole (TP4: cards
   // 2h and 2h + 1 hold kv head h), else its own 1/cards. 0 = the plain split.
   int append_heads = 0;
+  // One entry per appended tensor, in `append`'s order: that tensor's heads under the rule above (0 = its own
+  // contiguous 1/cards). Empty = every appended tensor takes `append_heads`. Arch muse_glimmer TP4 appends k | v (2 kv
+  // heads: cards 2h and 2h + 1 hold kv head h whole) and its gate (32 heads: its 1/4, the card's q heads).
+  std::vector<int> append_heads_each;
   // qwen38 TP4 with the KV split by tokens (kernels/attention/qsa.hpp): under a rows split, after this card's own rows
   // and before the appended ones, the first `peer_keep` rows of every `peer_block` rows of the partner's (card ^ 1) slice
   // (the partner's q heads without their gates: blocks of q | gate = 512 rows, keep 256). 0 = none.

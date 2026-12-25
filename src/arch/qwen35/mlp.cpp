@@ -45,7 +45,7 @@ MlpBytes Mlp::bytes_of(const Config &cfg, const util::CardSpans &columns, int ca
           .part = part_bytes(rows, cfg.hidden),
           .out = out_bytes(rows, cfg.hidden),
           .silu = static_cast<size_t>(kernels::kSiluTabSize) * 4,
-          .wire_inbox = bytes_if(wire, [&] { return kernels::pair_wire_words(cfg.hidden) * 4; }),
+          .wire_inbox = bytes_if(wire, [&] { return kernels::pair_wire_words(cfg.hidden, columns.cards) * 4; }),
           .wire_error = bytes_if(wire, [] { return kStatusWordsBytes; })};
 }
 
@@ -55,14 +55,14 @@ MlpRowsBytes Mlp::rows_bytes_of(const Config &cfg, const util::CardSpans &column
   return {.gate_up = bytes_if(setup.gate_up, [&] { return gate_up_bytes(rows_max, ipc); }),
           .h = bytes_if(!setup.lent_h, [&] { return h_bytes(rows_max, ipc); }),
           .part = part_bytes(rows_max, cfg.hidden),
-          .wire_inbox = bytes_if(wire, [&] { return kernels::pair_rows_wire_words(rows_max, cfg.hidden) * 4; }),
+          .wire_inbox = bytes_if(wire, [&] { return kernels::pair_rows_wire_words(rows_max, cfg.hidden, columns.cards) * 4; }),
           .wire_error = bytes_if(wire, [] { return kStatusWordsBytes; })};
 }
 
 Mlp::Mlp(Fabric &fab, const Config &cfg, const util::CardSpans &columns, int rows) : fab_(fab), cfg_(cfg), columns_(columns), step_rows_(rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("qwen35 mlp: rows 1..kRows");
   const int C = static_cast<int>(fab.size());
-  if (C > 2) throw std::runtime_error("qwen35 mlp: the pair wire pairs exactly two cards");
+  if (C > 2 && C != kernels::kWireCardsMax) throw std::runtime_error("qwen35 mlp: the sums pair two cards or join four");
   check_mlp_columns(cfg, columns, C);
   if (cfg.hidden % 64) throw std::runtime_error("qwen35 mlp: hidden size " + std::to_string(cfg.hidden) + " is not a multiple of 64");
   hidden_ = cfg.hidden;
@@ -92,9 +92,13 @@ Mlp::Mlp(Fabric &fab, const Config &cfg, const util::CardSpans &columns, int row
     q.memset(k.h, 0, bytes.h);
     q.memset(k.part, 0, bytes.part);
     kernels::swiglu_table(q, k.silu);
+    if (C == 2) k.wire.peer_inbox = cards_[static_cast<size_t>(1 - c)].wire.inbox;
+    if (C == kernels::kWireCardsMax) {  // four cards: every card's inbox (recursive doubling)
+      for (int d = 0; d < C; ++d) k.wire.quad.inbox[static_cast<size_t>(d)] = cards_[static_cast<size_t>(d)].wire.inbox;
+      k.wire.quad.card = c;
+    }
     if (C > 1) {
-      k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
-      kernels::pair_wire_init(q, hidden_, k.wire.inbox);
+      kernels::pair_wire_init(q, hidden_, k.wire.inbox, C);
       q.memset(k.wire.error, 0, kStatusWordsBytes);
     }
     q.wait();
@@ -144,8 +148,12 @@ void Mlp::reserve_rows(int rows_max, const std::vector<bf16 *> &h, const std::ve
     Rows &r = rows_[static_cast<size_t>(c)];
     auto &q = fab_.compute(static_cast<size_t>(c));
     if (C > 1 && !wire_ext_) {
-      r.wire.peer_inbox = rows_[static_cast<size_t>((c + 1) % C)].wire.inbox;
-      kernels::pair_rows_wire_init(q, rows_max, hidden_, r.wire.inbox);
+      if (C == 2) r.wire.peer_inbox = rows_[static_cast<size_t>(1 - c)].wire.inbox;
+      if (C == kernels::kWireCardsMax) {
+        for (int d = 0; d < C; ++d) r.wire.quad.inbox[static_cast<size_t>(d)] = rows_[static_cast<size_t>(d)].wire.inbox;
+        r.wire.quad.card = c;
+      }
+      kernels::pair_rows_wire_init(q, rows_max, hidden_, r.wire.inbox, C);
       q.memset(r.wire.error, 0, kStatusWordsBytes);
     }
     q.wait();
@@ -197,9 +205,10 @@ void Mlp::gate_up_rows(int c, int lo, int rows, const bf16 *x, const MlpWeights 
 void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<MlpWeights> &w, const std::vector<bf16 *> &out, bool reduce, bool fused,
                    const kernels::PairSplitSend *const *send, bool gu_ready, int parity) {
   const size_t C = cards_.size();
-  if (m < 1 || m > rows_max_) throw std::invalid_argument("qwen35 mlp: run_rows past reserve_rows");
+  if (m < 1 || rows_off_ + m > rows_max_) throw std::invalid_argument("qwen35 mlp: run_rows past reserve_rows");
   if (x.size() != C || w.size() != C || out.size() != C) throw std::invalid_argument("qwen35 mlp: one input, weight set and output per card");
-  if (send && (reduce || C != 2)) throw std::invalid_argument("qwen35 mlp: send is the split sum's (two cards, reduce false)");
+  if (send && (reduce || (C != 2 && C != kernels::kWireCardsMax)))
+    throw std::invalid_argument("qwen35 mlp: send is the split sum's (two or four cards, reduce false)");
   if (gu_ready && !fused) throw std::invalid_argument("qwen35 mlp: gu_ready is the fused path's");
   sent_.assign(C, sycl::event{});
   for (size_t c = 0; c < C; ++c) {
@@ -213,9 +222,9 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
     if (gu_ready) {
       // h filled by gate_up_rows (its gate | up deltas applied there)
     } else if (fused && !gu_lora) {
-      // h's only reader is down below; on W4A8 it takes the codes (a split down starts at the cards' boundary: codes are found
-      // from a row that is a multiple of 4). A down delta reads the bf16 h: written in full then.
-      const bool codes_only = (!send || (send[c] ? kernels::pair_split_owner_rows(*send[c]->sp, 0, m).hi : m / 2) % 4 == 0) && !dn_lora;
+      // h's only reader is down below; on W4A8 it takes the codes (a split down starts at the cards' boundaries: codes are
+      // found from a row that is a multiple of 4). A down delta reads the bf16 h: written in full then.
+      const bool codes_only = (!send || (send[c] ? kernels::pair_split_aligned(*send[c]->sp, m, 4) : m / 2 % 4 == 0)) && !dn_lora;
       kernels::w4a16_pf_set_h_codes_only(codes_only);
       ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_pf_swiglu(q, m, x[c], hidden_, w[c].gate_up.w, w[c].gate_up.scales, r.h, ipc, ipc, hidden_, kPfShapeByRows,
                                                               gate_up_step_ksplit(static_cast<int>(c)));
@@ -223,37 +232,40 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
     } else {
       gate_up_unfused(static_cast<int>(c), 0, m, x[c], w[c]);
     }
+    float *const part = r.part + static_cast<size_t>(rows_off_) * hidden_;  // (a prefill lane's rows: set_rows_offset)
     auto down = [&](int lo, int rows) {
-      return kernels::w4a16_gemm_pf(q, rows, r.h + static_cast<size_t>(lo) * ipc, ipc, w[c].down.w, w[c].down.scales, r.part + static_cast<size_t>(lo) * hidden_,
+      return kernels::w4a16_gemm_pf(q, rows, r.h + static_cast<size_t>(lo) * ipc, ipc, w[c].down.w, w[c].down.scales, part + static_cast<size_t>(lo) * hidden_,
                                     hidden_, hidden_, ipc);
     };
-    if (send && send[c] && !dn_lora) {  // the peer's rows first, their copy beside the own rows (a LoRA down: the plain sum)
+    if (send && send[c] && !dn_lora) {  // the other cards' rows first, their copies beside the own rows (a LoRA down: the plain sum)
       const kernels::PairSplitSend &sd = *send[c];
       const int card = static_cast<int>(c);
-      const kernels::RowRange peer = kernels::pair_split_owner_rows(*sd.sp, 1 - card, m), own = kernels::pair_split_owner_rows(*sd.sp, card, m);
-      if (cfg_.muse) {  // in pieces (measured on it), the first copy beside the next piece's GEMM
+      const kernels::RowRange own = kernels::pair_split_owner_rows(*sd.sp, card, m);
+      if (cfg_.muse && sd.sp->cards == 2) {  // in pieces (measured on two cards), the first copy beside the next piece's GEMM
+        const kernels::RowRange peer = kernels::pair_split_owner_rows(*sd.sp, 1 - card, m);
         const int pieces = kernels::pair_split_send_pieces(peer.rows(), kernels::w4a16_pf_onednn() > 0 ? kernels::w4a16_pf_onednn_rows() : 0);
         for (int i = 0; i < pieces; ++i) {
           const kernels::RowRange rr = kernels::pair_split_send_piece_rows(peer, i, pieces);
           if (rr.rows() > 0) down(rr.lo, rr.rows());
-          sent_[c] = kernels::pair_split_send_piece(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq, rr);
+          sent_[c] = kernels::pair_split_send_piece(q, sd.side, card, m, hidden_, part, *sd.sp, sd.seq, rr);
         }
       } else {
-        if (peer.rows() > 0) down(peer.lo, peer.rows());
-        sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq);
+        if (own.lo > 0) down(0, own.lo);  // (two cards: the peer's rows are one of these two parts)
+        if (own.hi < m) down(own.hi, m - own.hi);
+        sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, part, *sd.sp, sd.seq);
       }
       if (own.rows() > 0) ev_[c].down = down(own.lo, own.rows());
     } else {
       ev_[c].down = down(0, m);
     }
-    if (dn_lora) ev_[c].down = kernels::lora_apply(q, m, r.h, lora->down, r.part, hidden_, *lora->scratch);  // the down delta before the sum
+    if (dn_lora) ev_[c].down = kernels::lora_apply(q, m, r.h, lora->down, part, hidden_, *lora->scratch);  // the down delta before the sum
     if (reduce) {
       kernels::PairRowsWire xw{};
       if (wire_ext_ && C > 1) {
         xw = *ext_wire_[c];
         xw.bf16 = false;  // the MLP's prefill sums stay fp32
       }
-      ev_[c].reduce = kernels::pair_reduce_rows(q, m, hidden_, r.part, C > 1 ? (wire_ext_ ? &xw : &r.wire) : nullptr, wire_ext_ ? parity : rows_parity_, out[c]);
+      ev_[c].reduce = kernels::pair_reduce_rows(q, m, hidden_, part, C > 1 ? (wire_ext_ ? &xw : &r.wire) : nullptr, wire_ext_ ? parity : rows_parity_, out[c]);
     }
   }
   if (reduce && !wire_ext_) rows_parity_ ^= 1;

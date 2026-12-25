@@ -98,6 +98,85 @@ computed on selected pages, and later text reads those. With the default window 
 within 0.0005 of the full read, with every interval across 0 (at most +-0.0017). Other kinds of text, and recall of single facts with the
 window, were not measured. Leave the setting off where answers depend on fine detail deep in a long prompt.
 
+## Four cards (TP4)
+
+`XEN_TP=4` runs Muse on cards 0-3. With 2 kv heads the cards cannot each hold kv heads of their own, so each pair of
+cards holds one kv head whole and takes half of its 16 q heads:
+- Cards 2h and 2h + 1 hold kv head h (`DenseSpec::append_heads_each` for k | v).
+- The gate columns split with the q heads.
+- Each card attends at group 8: `fa_muse<8, ...>` in the prompt's attention, the group-8 decode instances in steps.
+- The vocabulary splits four ways, and the pick wire joins the pairs in two hops.
+
+Two kinds of sums run on four cards:
+- Each decode step sums on the four-card recursive-doubling mailbox, (p0 + p1) + (p2 + p3).
+- A prompt's many-row sums run on the four-card split sum: each card adds its quarter of the rows in the same order,
+  then copies the quarter back.
+- From 512 rows, as at TP2, the producers send the other cards' rows first. Each card then norms only its own quarter
+  and shares that quarter's W4A8 codes in place of the summed rows, which halves the bytes copied back.
+  The quarters' cuts are rounded to multiples of 4, so every card's rows start on whole codes.
+- From 4,096 rows a prompt call runs as lanes (`prefill_lanes`): up to four, each at least 2,048 rows and each a call of
+  its own rows. Each layer runs every lane's sum and own-rows norm before any lane's attention, then the same for the
+  MLP. So one lane's partials and codes are on the links while the cards compute the other lanes. Each lane past the
+  first has its own split sum buffers; the probe's A/B reads the same logits with lanes as without.
+
+Decode step graphs (`XEN_STEP_GRAPHS`) are on by default at TP4, because an eager four-card step waits on the host's
+launches. Draft trees stay off at every card count, since the tree verify's side rows are not window-aware. The DFlash 2
+chain runs as at TP2.
+
+```bash
+XEN_TP=4 XEN_MODEL_ENV=muse-glimmer-30b XEN_MODEL=/path/to/muse-glimmer-1.5-30B-gptq-int4-g128 \
+XEN_DRAFTER_MODEL=/path/to/muse-glimmer-1.5-30B-assistant scripts/start-server.sh
+```
+
+At `XEN_TP=4`, `models/presets/muse-glimmer-30b.tp4.env` sets these over the two-card preset:
+- 16,384-token prefill chunks, so a long prompt's chunks run as four lanes of 4,096 rows.
+- `XEN_PREFILL_GEMM_ROWS=192`: the library GEMMs from 192 rows, so a follow-up turn resumes at multiples of 1,024
+  tokens with the cold read's bits (below).
+- `XEN_RESERVE=2`: the auto KV pool leaves 2 GiB per card free after the warm-up, for the decode step graphs and the
+  drafter's pass graphs (on B70 cards about 3.7M tokens of pool, and no graph is dropped in the standard suite). With
+  the default reserve the larger chunk's scratch and sliding-window rings leave the graphs too little VRAM. With 4 GiB,
+  four 24 GB cards (`XEN_EMU_CARD=b60`) would hold no full context.
+- 256 step graphs and 384 drafter pass graphs kept, since four cards' steps and drafts take more shapes than two.
+
+A prompt resumes from the prefix cache at multiples of 1,024 tokens at TP4, not at multiples of the chunk
+(`Model::call_align`). With `onednn-all`, every GEMM part of a four-card call is a card's quarter of the call or more,
+and Muse's prompt attention never splits over the context. A quarter can be up to 3 rows short, since the cuts land on
+whole codes of 4 rows. So once every quarter reaches `XEN_PREFILL_GEMM_ROWS`, a resumed call rounds every row as the
+cold read's longer call did. With 192 rows, a resumed call of 1,024+ rows has quarters of 253+ rows.
+- Not finer than 1,024: the library's GEMMs round a row differently in parts of under about 160 rows (with
+  `XEN_PREFILL_GEMM_ROWS=128`, resumed calls of 544 to 618 rows differed from a cold read, from 656 rows they matched).
+- Not with the base 256 rows: resumed calls of 1,026, 1,027 and 1,031 rows have a 254- or 255-row quarter, which the
+  ESIMD GEMMs take, and they differed. `call_align` then keeps 2,048.
+
+Checked against a server with the prefix cache off, by each request's first-token top-20 logprobs, all equal:
+- 28 turns of four linear chats from 1.6K to 32K tokens.
+- Three chats interleaved turn by turn, a fork from an old turn, a rollback, and six concurrent requests on a shared
+  5K head (these need the snapshots' sliding-layer windows: without them a fork and the shared-head requests differed).
+- 20 tails of 1.1K to 2K rows resumed after a shared head, and resumed calls of every size from 1,024 to 1,043 rows.
+
+`xenithium-bench --suite standard` on Arc Pro B70 cards, with the shipped presets (16 slots, DFlash 2 chains, vision on):
+
+| Metric | 2 cards (TP2) | 4 cards (TP4) |
+|---|---:|---:|
+| Single-stream decode (benchmark mix) | 276 tok/s | 398 tok/s |
+| Agentic mix | 259 tok/s | 364 tok/s |
+| Total tok/s at 1 / 2 / 4 / 8 / 16 streams | 192 / 327 / 511 / 637 / 814 | 290 / 414 / 596 / 779 / 1,006 |
+| Prefill at 2K / 8K / 32K | 5,536 / 5,721 / 5,345 tok/s | 6,176 / 7,927 / 8,052 tok/s |
+| Prefill at 64K / 128K | 4,864 / 3,980 tok/s | 7,458 / 6,476 tok/s |
+| Decode at 32K / 109K of context | 156 / 128 tok/s | 218 / 163 tok/s |
+| Chat turn 2, time to first token | 976 ms | 489 ms |
+| Document hit at 32K / 109K, time to first token | 561 / 220 ms | 284 / 413 ms |
+| Quality (34 answers) | 97.1 % | 97.1 % |
+
+Both servers were started by `scripts/start-server.sh` with only the model, `XEN_TP` and the model paths. Speeds vary
+by about 3 % between server starts (decode at depth by more). At 109K a hit reads 1,485 tokens again at TP4 (a resumed
+call keeps 1,024+ rows) where TP2 had a snapshot 461 tokens from the document's end.
+
+The split sums still bound the prompt speed at TP4. On this host the four cards share PCIe switch uplinks, about
+25 GB/s per card for the sums' pattern. Without lanes each sum ran after the compute it summed: an 8,192-row chunk took
+about 45 % longer than its compute alone (the probe with the sums' waits skipped). With four lanes of a 16,384-row chunk
+that is about 11 %. The 2K prompt is one call under two lanes' rows, so it runs whole.
+
 ## Images
 
 An image over `XEN_VISION_MAX_PIXELS` is scaled down to fit it. Images are encoded in parts between the
