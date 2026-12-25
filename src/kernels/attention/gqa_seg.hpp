@@ -272,9 +272,10 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     if constexpr (TR != 0) {
       if (sidewg) {  // the side row's split: the first (se 0) / second (se 1) one holding a tile of it from p0 on
         if (!treeg || !side[0]) return;
-        const int nt0 = (vpos[0] + 1 + kTile - 1) / kTile, ts = cut_tps(nt0);
+        const int nt0 = (vpos[0] + 1 + kTile - 1) / kTile, ts = win > 0 ? 1 : cut_tps(nt0);  // windowed: a split is one tile
         if (se && (nt0 - 1) / ts == tb / ts) return;
         sp = tb / ts + se;
+        if (win > 0) sp %= gqa_win_splits(win);  // the split the merge reads tile tb + se from
       }
     }
     const int tps0 = (Blocks && pick) ? sel_tps(nsel) : cut_tps(pick ? nsel : (vpos[0] + 1 + kTile - 1) / kTile);
@@ -287,7 +288,8 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     int lot[RM];  // a row's lowest token (windowed; 0 otherwise)
     int wt = 0;
     if (winl) {
-      const int lo0 = (s0.pos + 1 > win ? s0.pos + 1 - win : 0) / kTile;
+      const int p1 = (treeg ? tp0 : s0.pos) + 1;  // a tree's rows sit at p0 + depth: any of them may be the root's child
+      const int lo0 = (p1 > win ? p1 - win : 0) / kTile;
       const int wsp = gqa_win_splits(win);
       wt = lo0 + ((sp - lo0 % wsp) % wsp + wsp) % wsp;
       tps = 1;
@@ -309,7 +311,7 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     for (int p = 0; p < RM; ++p) {
       if (!winl) act[p] = act[p] && sp < cut_nsp(ntl[p], tps);
       if constexpr (TR != 0) {
-        if (!sidewg && side[p] && sp >= tb / tps) act[p] = false;  // TR: the row's side work-group runs this split
+        if (!sidewg && side[p] && (winl ? wt >= tb : sp >= tb / tps)) act[p] = false;  // TR: the row's side work-group runs this split
       }
       if (act[p]) {
         any = true;
@@ -320,7 +322,11 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     if (!any) return;
     const int32_t *pages = pages0 + static_cast<size_t>(s0.slot) * slot_pages;
     const int tile0 = win > 0 ? wt : sp * tps, tile1 = win > 0 ? wt + 1 : (tile0 + tps < ntl_max ? tile0 + tps : ntl_max);
-    const int lo_g = win > 0 ? lot[0] : 0;  // the group's lowest token (its first row's)
+    int lo_g = win > 0 ? lot[0] : 0;  // the group's lowest token (a chain: its first row's)
+    if (win > 0 && treeg)
+#pragma unroll
+      for (int p = 1; p < RM; ++p)
+        if (r_lo + p < r_hi && lot[p] < lo_g) lo_g = lot[p];
     auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
     // q of every row's heads for this item's 64 dims: [chunk][NH][16]
     esimd::simd<bf16, QK ? 16 : kDc * NH * 16> qa;
@@ -537,7 +543,7 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
         nib.merge(esimd::simd<uint32_t, N>(static_cast<uint32_t>(uanc >> 32)) >> sh, vi >= 8);
         const esimd::simd<int32_t, N> ps = esimd::simd<int32_t, N>(nib & 15u) + tp0;  // the path row's position
         const int pb = (tp0 + seg_n - 1) / kTile;
-        const int32_t sa = (pages[tb] * hkv + kvh) * kPage - tb * kTile, sb = (pages[pb] * hkv + kvh) * kPage - pb * kTile;
+        const int32_t sa = (pages[ring ? tb % ring : tb] * hkv + kvh) * kPage - tb * kTile, sb = (pages[ring ? pb % ring : pb] * hkv + kvh) * kPage - pb * kTile;
         esimd::simd<int32_t, N> pslot = ps + sa;
         pslot.merge(ps + sb, ps >= pb * kTile);
         esimd::simd<uint32_t, N> srcv = esimd::simd<uint32_t, N>(ln) + static_cast<uint32_t>(slot);
