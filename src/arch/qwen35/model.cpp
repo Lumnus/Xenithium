@@ -97,6 +97,7 @@ constexpr int ring_snap_pages(int window) { return (window - 2) / k::kQsaPage + 
 static_assert(ring_snap_pages(513) == 10 && ring_snap_pages(2048) == 34);  // arch flint, arch muse_glimmer
 // A prefill chunk buffer holds 4 rows past the chunk: the decode kernels of a short last slice read and write 4 rows.
 constexpr int kPfPadRows = 4;
+static_assert(kPfResumeRows / 2 > k::kStepRows32 + 4);  // no such call takes the short-call GEMMs (prefill_short)
 // A chunk's own rope rows are allocated with one page past them.
 constexpr size_t kChunkRopePadBytes = 4096;
 
@@ -511,6 +512,14 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     throw std::invalid_argument("qwen35 model: arch flint has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
   if (muse && loads_mtp(opt))
     throw std::invalid_argument("qwen35 model: arch muse_glimmer has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
+  if (const int al = opt.resume_align; al != 0) {
+    if (!muse) throw std::invalid_argument("qwen35 model: resume_align is built for arch muse_glimmer");
+    if (al < 0 || al % k::kQsaPage || prefill_chunk() % al || prefill_chunk() < 2 * std::max(al, kPfResumeRows))
+      throw std::invalid_argument("qwen35 model: resume_align " + std::to_string(al) + " is no multiple of 64 that fits a whole number of times, at least twice, in the prefill chunk of " +
+                                  std::to_string(prefill_chunk()));
+    if (k::w4a16_pf_onednn() > 0 && k::w4a16_pf_onednn_rows() > kPfResumeRows)
+      throw std::invalid_argument("qwen35 model: resume_align needs the library GEMMs from " + std::to_string(kPfResumeRows) + " rows or fewer (w4a16_pf_set_onednn_rows)");
+  }
   // flint's tree verify needs a KV move the rings lack; Muse's group-16 heads are outside the tree kernel's groups
   if ((flint || muse) && opt.dflash_tree > 0)
     throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
@@ -2931,7 +2940,10 @@ bool Model::pf_codes_only(int m) const {
   return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || cut % 4 == 0);
 }
 
-int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
+int Model::call_align() const {
+  if (opt_.resume_align > 0) return opt_.resume_align;  // (arch muse_glimmer's fa body has no context splits)
+  return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk();
+}
 
 void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj, bool codes_only, PfNorm mode,
                     const k::RmsPostNorm &post) {

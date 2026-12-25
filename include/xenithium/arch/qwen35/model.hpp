@@ -76,6 +76,10 @@ namespace xenithium::arch::qwen35 {
 // kPairSplitMinRows is 64): same bits as the rows wire. Calls of 9-15 rows keep the rows wire, 1-8 rows run as decode
 // GEMMs.
 inline constexpr int kPfSplitMinRows = 16;
+// ModelOptions::resume_align: the fewest rows of a prefill call, and the most the library GEMMs' row threshold may be. A
+// card's part of a call that is split (512 rows or more) then has as many, so every GEMM of every call takes one route.
+// (Not fewer: the library gives other bits at 32 rows than from 33 on.)
+inline constexpr int kPfResumeRows = 128;
 
 struct ModelOptions {
   int64_t context = 8192;                  // tokens of KV per attention layer (rounded up to 64)
@@ -225,6 +229,10 @@ struct ModelOptions {
   // Pinned host memory for the prefix cache's snapshots (GiB over both cards; 0 = no snapshots). One snapshot holds a
   // slot's GDN states (+ the DFlash rings; arch flint: the sliding layers' ring windows): snap_bytes.
   double snap_gib = 0;
+  // Arch muse_glimmer, > 0 (a multiple of 64 that fits twice in the prefill chunk): snapshots at multiples of it instead of
+  // the prefill chunk (call_align). Prefill calls then keep kPfResumeRows rows or more (call_min_rows), and the caller has
+  // set the library route's row threshold to kPfResumeRows or less, so a row's bits do not depend on its call's size.
+  int resume_align = 0;
   // Page-selected decode attention (opt-in). N > 0 keeps every attention page's key bounds (KV pool + 1/32 at int8 KV)
   // and lets a decode step whose context passes N pages attend, per sequence and kv head, to N of them: the first, the
   // last 16 and the best page scores of the rest (kernels::GqaStep::select). StepOptions::attn_select overrides it per
@@ -664,8 +672,10 @@ class Model {
   int prefill_chunk() const { return prefill_chunk_rows(opt_); }
   // The prefix cache's alignment (StepModel::snap_align): 64 where a row's bits do not depend on its prefill call's size
   // (no fa-body context splits, no library GEMM route); else the prefill chunk, so a cached continuation runs the very
-  // calls a cold read runs (the tail splits and the library-vs-own GEMM choice follow the call's rows).
+  // calls a cold read runs (the tail splits and the library-vs-own GEMM choice follow the call's rows). With
+  // ModelOptions::resume_align: that.
   int call_align() const;
+  int call_min_rows() const { return opt_.resume_align > 0 ? kPfResumeRows : 0; }  // (StepModel::prefill_min_rows)
   // One prefill call in parts (): prefill_begin(ids, n <= prefill_chunk, next) on the current
   // slot, then prefill_advance(layers) runs that many more layers (at least 1) and returns true once all ran (picks /
   // logits / draft_after_prefill then as after prefill()). Same bits as one call. Between parts steps of OTHER slots may

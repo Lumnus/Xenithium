@@ -62,6 +62,12 @@ to 50 s, but the cached turn slowed to 28 s (only 24,576 tokens matched) and a 3
 prompt took 26 s instead of 15 s, so 4096 is the better setting. The prefix cache is shared across
 API clients, so disable it where clients must not infer each other's prompt prefixes.
 
+A follow-up turn continues from a multiple of the prefill chunk, so it reads up to 4,096 tokens again besides its new
+text. `XEN_PF_RESUME_ALIGN=64` lets it continue at multiples of 64 tokens: it reads at most about 190 tokens again. All
+prompt calls of 128 rows or more then take one GEMM route (oneDNN's rounding under `onednn` / `onednn-all`), so a
+continued prompt still gives the reply of one read from the start. The rounding of shorter calls changes against the
+preset, which is why it is off by default.
+
 The server accepts top-level `enable_thinking` and `thinking.type` as well as
 `chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools (or with `tool_choice: "none"`) then starts
 the answer to the user at once. With tools the prompt already holds an empty message to itself, so the

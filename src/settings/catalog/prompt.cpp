@@ -15,6 +15,7 @@ constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"6
 constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
 constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
+constexpr Choice kResumeAlignChoices[] = {{"0", "the prefill chunk"}, {"64"}, {"256"}, {"1024"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
 
@@ -149,6 +150,21 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + time to first token of the next turn.\n"
          "Takes: - bit-exactness: late tokens may differ slightly from a cache-free run."},
+    {.key = "XEN_PF_RESUME_ALIGN", .flag = "--pf-resume-align", .label = "Prefix cache resume points", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 64, .hi = 2048, .multiple_of = 64, .choices = kResumeAlignChoices, .zero_is_off = true},
+     .bind = bind<&serve::Options::pf_resume_align>(), .unit = "tokens", .value_hint = "0|64..2048", .needs = {Capability::resume_align},
+     .output = Output::numerics,
+     .brief = "muse_glimmer: how finely the prefix cache can continue a conversation.\n"
+         "\n"
+         "`0`  at multiples of the prefill chunk (`XEN_PREFILL_CHUNK`): a follow-up turn reads up to a chunk again (the default)\n"
+         "`64`  at multiples of 64 tokens: it reads its new text and at most about 190 tokens again\n"
+         "`128` .. `2048`  coarser; the prefill chunk must be a multiple of it, at least twice as long\n"
+         "\n"
+         "Gives (64): + time to first token of follow-up turns.\n"
+         "Takes (64): - a small numerics change: prompt calls of 128 rows or more all run the library's rounding, as with `XEN_PREFILL_GEMM_ROWS` "
+         "128, which a value here overrides. - some speed of calls that short.\n"
+         "Note: a continued prompt gives the reply of one read from the start.\n"
+         "Needs: the prefix cache."},
     {.key = "XEN_PC_MARK_LAST", .flag = "--pc-mark-last", .label = "Prefix cache mark the resume point", .group = Group::prompt, .kind = Kind::toggle,
      .bind = bind<&serve::Options::pc_mark_last>(), .value_hint = "0|1", .hidden = true,
      .brief = "Prefix cache policy. The last aligned prompt-call end of a chat prompt, where the next turn resumes, becomes a protected snapshot (a "
