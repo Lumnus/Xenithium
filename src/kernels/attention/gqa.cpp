@@ -243,7 +243,8 @@ sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights
     const int r = g / units, u = g % units;
     const SegRow sr = seg_row(rec, rstride, seg_rows, r);
     const int p = sr.pos;
-    const int rp = p + (mrope ? (rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : rdelta) : 0);
+    // a draft tree's row ropes at its depth (seg_vpos), its K / V slot stays p
+    const int rp = seg_vpos(rec, rstride, sr) + (mrope ? (rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : rdelta) : 0);
     const int32_t *pages = pages0 + static_cast<size_t>(sr.slot) * slot_pages;
     auto norm_rope = [&](esimd::simd<float, D> v, const bf16 *nw, float qscale) SYCL_ESIMD_FUNCTION {
       esimd::simd<float, D> n = v;
