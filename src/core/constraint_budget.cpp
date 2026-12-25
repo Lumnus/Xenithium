@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <functional>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -152,9 +153,9 @@ MatchProbe probe_match(const ConstraintSpec &spec, int64_t vocab, int steps, std
   MatchProbe p;
   p.masks = static_cast<int>(us.size());
   if (us.empty()) return p;
-  const auto mid = us.begin() + static_cast<std::ptrdiff_t>(us.size() / 2);
-  std::nth_element(us.begin(), mid, us.end());
-  p.median_mask = microseconds(*mid);
+  const auto second = us.begin() + (us.size() > 1 ? 1 : 0);
+  std::nth_element(us.begin(), second, us.end(), std::greater<>{});
+  p.sustained_mask = microseconds(*second);
   return p;
 }
 

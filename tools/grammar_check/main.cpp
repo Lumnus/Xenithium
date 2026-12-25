@@ -1,7 +1,7 @@
 // Compiles grammars for the server, one after the other, in a process the server can kill (server/grammar_checker.hpp).
 //   xenithium-grammar-check --model DIR --vocab N --eos ID,ID --markup ID,ID
 // stdin: "KIND BYTES\n" and that many bytes of source; stdout: "ready" once set up, then one JSON line per source,
-// {"ok":true,"mask_us":N} (N: the median time of a few of its masks, core::probe_match; absent when none was taken) or
+// {"ok":true,"mask_us":N} (N: what its slow masks take, core::MatchProbe::sustained_mask; absent when no mask was taken) or
 // {"ok":false,"err":"..."}. Ends when stdin does.
 #include <charconv>
 #include <chrono>
@@ -39,7 +39,7 @@ std::optional<text::XgrammarKind> kind_of(std::string_view name) {
   return std::nullopt;
 }
 
-// The masks the matching probe times (core::probe_match): a median of 8 is not one slow first mask (a cache filling),
+// The masks the matching probe times (core::probe_match): 8 reach past the start of the grammar's alternatives,
 // and the walk stops after 2 s, well inside the server's compile limit (GrammarChecker::Limits::compile, 5 s).
 constexpr int kProbeMasks = 8;
 constexpr std::chrono::milliseconds kProbeWalk{2000};
@@ -54,7 +54,7 @@ std::string answer(const text::XgrammarVocab &vocab, int64_t vocab_size, const s
   v.set("ok", json::Value::boolean(spec != nullptr));
   if (spec) {
     const core::MatchProbe p = core::probe_match(*spec, vocab_size, kProbeMasks, kProbeWalk);
-    if (p.masks > 0) v.set("mask_us", json::Value::integer(p.median_mask.count()));
+    if (p.masks > 0) v.set("mask_us", json::Value::integer(p.sustained_mask.count()));
   } else {
     v.set("err", json::Value::string(err));
   }

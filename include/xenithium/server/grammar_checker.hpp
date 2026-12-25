@@ -21,7 +21,7 @@ class GrammarChecker {
     std::chrono::milliseconds compile{5000};
     std::chrono::milliseconds start{60000};     // the child's tokenizer setup
     uint64_t memory_bytes = uint64_t{4} << 30;  // the child's address space
-    // After the compile the child times a few masks of the grammar (core::probe_match, within `compile`); a median mask
+    // After the compile the child times a few masks of the grammar (core::probe_match, within `compile`); slow masks
     // past this refuses the source, as the engine would cut a request that matches it (core::MatchBudget). 0 = not checked.
     std::chrono::milliseconds mask{0};
   };

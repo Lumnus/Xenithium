@@ -40,7 +40,9 @@ struct MatchBudget {
 // special and end-of-text tokens sit), until `steps` masks, the walk's end (no mask, nothing allowed, a failed state),
 // or `stop_after` of walking. vocab: the masks' length in tokens.
 struct MatchProbe {
-  std::chrono::microseconds median_mask{0};  // 0 when no mask was taken
+  // The second slowest mask (the only one, when one was taken; 0 for none): a large alternation is slow only until the
+  // text settles on a few branches, which a median over the walk hides, while one slow mask alone may be a one-off.
+  std::chrono::microseconds sustained_mask{0};
   int masks = 0;
 };
 [[nodiscard]] MatchProbe probe_match(const ConstraintSpec &spec, int64_t vocab, int steps, std::chrono::milliseconds stop_after);

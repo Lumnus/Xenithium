@@ -26,8 +26,8 @@ constexpr size_t kMaxLine = 1 << 16;  // an answer: a verdict and one error mess
 using Outcome = GrammarChecker::Outcome;
 using Verdict = GrammarChecker::Verdict;
 
-// The child's answer, {"ok":true,"mask_us":N} or {"ok":false,"err":"..."}: a compiled source whose median mask
-// (core::probe_match) is past mask_limit is refused as well. An answer without mask_us (no mask taken) passes.
+// The child's answer, {"ok":true,"mask_us":N} or {"ok":false,"err":"..."}: a compiled source whose slow masks
+// (core::probe_match) are past mask_limit is refused as well. An answer without mask_us (no mask taken) passes.
 Verdict verdict_of(const json::Value &answer, std::chrono::milliseconds mask_limit) {
   const json::Value *ok = answer.get("ok");
   if (!ok || !ok->is_bool() || !ok->b) {

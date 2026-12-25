@@ -2131,7 +2131,8 @@ struct SlowConstraint final : core::TokenConstraint {
   }
   const uint64_t *allowed() override {
     ++rec->calls;
-    std::this_thread::sleep_for(mask_ms);
+    if (slow_masks != 0) std::this_thread::sleep_for(mask_ms);
+    if (slow_masks > 0) --slow_masks;
     return bits.data();
   }
   void accept(int32_t t) override {
@@ -2150,14 +2151,17 @@ struct SlowConstraint final : core::TokenConstraint {
   std::shared_ptr<Record> rec;
   std::array<uint64_t, 1> bits{};
   int wait_left = 0;
+  int slow_masks = -1;  // how many masks take mask_ms, from the first one; -1 = all
 };
 struct SlowSpec final : core::ConstraintSpec {
   std::chrono::milliseconds mask_ms{0}, accept_ms{0};
   int wait_tokens = 0;
+  int slow_masks = -1;
   std::shared_ptr<SlowConstraint::Record> rec = std::make_shared<SlowConstraint::Record>();
   std::unique_ptr<core::TokenConstraint> start() const override {
     auto c = std::make_unique<SlowConstraint>(mask_ms, accept_ms, rec);
     c->wait_left = wait_tokens;
+    c->slow_masks = slow_masks;
     return c;
   }
 };
@@ -2225,14 +2229,25 @@ void test_probe_match() {
   spec.mask_ms = 3ms;
   const core::MatchProbe p = core::probe_match(spec, 64, 5, 2000ms);
   const bool middle = spec.rec->accepted.size() == 5 && std::all_of(spec.rec->accepted.begin(), spec.rec->accepted.end(), [](int32_t t) { return t == 20; });
-  expect(p.masks == 5 && p.median_mask >= 3ms && p.median_mask < 100ms && middle,
-         "match probe: 5 masks of 3 ms, the middle allowed token each step (median " + std::to_string(p.median_mask.count()) + " us)");
+  expect(p.masks == 5 && p.sustained_mask >= 3ms && p.sustained_mask < 100ms && middle,
+         "match probe: 5 masks of 3 ms, the middle allowed token each step (sustained " + std::to_string(p.sustained_mask.count()) + " us)");
   SlowSpec slow;
   slow.mask_ms = 50ms;
   const core::MatchProbe q = core::probe_match(slow, 64, 100, 120ms);
-  expect(q.masks >= 2 && q.masks <= 4 && q.median_mask >= 50ms, "match probe: the walk stops at its time (" + std::to_string(q.masks) + " masks)");
+  expect(q.masks >= 2 && q.masks <= 4 && q.sustained_mask >= 50ms, "match probe: the walk stops at its time (" + std::to_string(q.masks) + " masks)");
   const core::MatchProbe none = core::probe_match(FailingSpec{}, 64, 5, 2000ms);  // no mask: one call, the walk ends
   expect(none.masks == 1, "match probe: a constraint with no mask ends the walk after one call");
+  // a large alternation: only the masks before the text settles on a few branches are slow
+  SlowSpec start_heavy;
+  start_heavy.mask_ms = 30ms;
+  start_heavy.slow_masks = 2;
+  const core::MatchProbe heavy = core::probe_match(start_heavy, 64, 8, 2000ms);
+  expect(heavy.sustained_mask >= 30ms, "match probe: two slow masks before fast ones count (" + std::to_string(heavy.sustained_mask.count()) + " us)");
+  SlowSpec one_off;
+  one_off.mask_ms = 30ms;
+  one_off.slow_masks = 1;
+  const core::MatchProbe outlier = core::probe_match(one_off, 64, 8, 2000ms);
+  expect(outlier.sustained_mask < 30ms, "match probe: one slow mask alone does not count (" + std::to_string(outlier.sustained_mask.count()) + " us)");
 }
 
 // A request whose grammar takes long to match ends with the bound's error after a few tokens; one beside it with a fast
@@ -2481,7 +2496,7 @@ void test_grammar_checker() {
   const auto big = c.check("regex", "big"), die = c.check("regex", "die"), then = c.check("regex", "good");
   expect(big.outcome == Outcome::refused && die.outcome == Outcome::refused && then.outcome == Outcome::ok,
          "grammar checker: one past the memory limit or that ends the child is refused, the next is served (" + big.err + ")");
-  // the child's median mask time against Limits::mask (0: not checked)
+  // the child's mask time against Limits::mask (0: not checked)
   GrammarChecker timed({"/bin/sh", "-c", child}, {.compile = 2s, .start = 5s, .mask = 20ms});
   const auto slow_match = timed.check("regex", "slowmatch"), fast_match = timed.check("regex", "fastmatch"), unchecked = c.check("regex", "slowmatch");
   expect(slow_match.outcome == Outcome::refused && slow_match.err.find("takes 50 ms per token") != std::string::npos &&
