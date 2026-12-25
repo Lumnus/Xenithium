@@ -40,6 +40,8 @@ class GqaBoundsRangeK;
 template <int G, int RB, class Units>
 class GqaSelScoreK;
 template <class Units>
+class GqaSelScoreMuseK;
+template <class Units>
 class GqaSelectK;
 
 // The rows that share one page set, and where their context ends.
@@ -65,8 +67,9 @@ struct SegUnits {
 struct BlockUnits {
   int pos0, block_rows, rows;
   bool dense_last;  // the last block keeps every page (GqaRowsSelect::dense_last_block)
+  int dense_from;   // -1, or: every block with a row at or past this one keeps every page (GqaRowsSelect::dense_from)
   int count() const { return (rows + block_rows - 1) / block_rows; }
-  bool keeps_all(int i) const { return dense_last && i == count() - 1; }
+  bool keeps_all(int i) const { return (dense_last && i == count() - 1) || (dense_from >= 0 && (i + 1) * block_rows > dense_from); }
   SelUnit unit(int i) const {
     const int row0 = i * block_rows, n = rows - row0 < block_rows ? rows - row0 : block_rows;
     return SelUnit{row0, n, pos0 + row0 + n - 1, 0};
@@ -81,11 +84,11 @@ inline esimd::simd<uint32_t, 16> order_keys(esimd::simd<float, 16> f) SYCL_ESIMD
   return keys;
 }
 
-// one work-group of kD items (item = dim) per (page unit, kv head): min / max over tokens [t0, t1) of the page
-inline void page_bounds(int d, const uint8_t *kp, const float *ksp, bool i8, size_t slot0, int n, bf16 *mn_out, bf16 *mx_out) {
+// one work-group of `dim` items (item = dim, the head_dim) per (page unit, kv head): min / max over tokens [t0, t1) of the page
+inline void page_bounds(int d, int dim, const uint8_t *kp, const float *ksp, bool i8, size_t slot0, int n, bf16 *mn_out, bf16 *mx_out) {
   float mn = INFINITY, mx = -INFINITY;
   for (int t = 0; t < n; ++t) {
-    const size_t e = (slot0 + static_cast<size_t>(t)) * kD + static_cast<size_t>(d);
+    const size_t e = (slot0 + static_cast<size_t>(t)) * dim + static_cast<size_t>(d);
     float v;
     if (i8) v = static_cast<float>(reinterpret_cast<const int8_t *>(kp)[e]) * ksp[slot0 + static_cast<size_t>(t)];
     else v = static_cast<float>(reinterpret_cast<const bf16 *>(kp)[e]);
@@ -115,11 +118,16 @@ struct ScoreJob {
   int hkv, hq;
   int budget;                // a unit of budget pages or fewer is not scored (the dense walk)
   const int32_t *slot_heads;  // device [slot][hkv] pages per (slot, kv head); null = budget for every head
-  int pages_of(int slot, int kvh) const { return slot_heads ? slot_heads[slot * hkv + kvh] : budget; }
+  // the pages a unit whose context spans np pages keeps (every one when it has no more)
+  int keeps(int slot, int kvh, int np) const {
+    return gqa_select_total(slot_heads ? slot_heads[slot * hkv + kvh] : budget, num, den, recent, np);
+  }
   int max_pages;             // pages the longest unit's context spans
   uint32_t *keys;            // order_keys of the pages' scores, [unit][kv head][key_stride]
   int key_stride;            // a multiple of kScorePages, >= max_pages
   int32_t *sel, *sel_n;      // out: the selection [unit][kv head][kGqaSelMax] and its count [unit][kv head]
+  int num = 0, den = 1;      // a budget that grows with the context (gqa_select_budget)
+  int recent = kGqaSelLocal;  // the last pages a selection always keeps
 };
 
 constexpr int kScorePages = 16;  // pages per hardware thread: the n of one DPAS call
@@ -142,7 +150,7 @@ sycl::event score_pages(sycl::queue &q, const ScoreJob &job, const Units &units)
     const SelUnit u = units.unit(seg);
     const int r0 = u.row0, r1 = u.row0 + u.rows - 1;
     const int np = u.last_pos / kPage + 1;
-    if (np <= job.budget || np <= job.pages_of(u.slot, kvh) || units.keeps_all(seg) || item * kScorePages >= np) return;
+    if (np <= job.budget || np <= job.keeps(u.slot, kvh, np) || units.keeps_all(seg) || item * kScorePages >= np) return;
     const int32_t *pages = job.pages0 + static_cast<size_t>(u.slot) * job.slot_pages;
     size_t bounds_at[kScorePages];  // each page's row of the bounds (pages past the context repeat the last one)
 #pragma unroll
@@ -182,6 +190,63 @@ sycl::event score_pages(sycl::queue &q, const ScoreJob &job, const Units &units)
   });
 }
 
+// The scores at head_dim 128 with 16 q heads per kv head (arch muse_glimmer), in blocks of kGqaMuseSelRows rows. One
+// hardware thread per 16 pages takes a block's rows 4 at a time (64 accumulators of 16 pages), 8 q heads per DPAS.
+// w_max = q / 2 + |q| / 4 and w_min = q / 2 - |q| / 4 are the weights above, exactly (a bf16 q in fp32).
+template <class Units>
+sycl::event score_pages_muse(sycl::queue &q, const ScoreJob &job, const Units &units) {
+  using gqa_detail::seg_k_operand;
+  namespace xmx = sycl::ext::intel::esimd::xmx;
+  static_assert(kSelSpread == 0.5f);
+  constexpr int D = 128, G = 16, RB = 4;
+  const int items = (job.max_pages + kScorePages - 1) / kScorePages;
+  return q.parallel_for<GqaSelScoreMuseK<Units>>(sycl::range<1>(static_cast<size_t>(units.count()) * job.hkv * items), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    const int thread = static_cast<int>(id[0]);
+    const int item = thread % items, kvh = (thread / items) % job.hkv, seg = thread / (items * job.hkv);
+    const SelUnit u = units.unit(seg);
+    const int np = u.last_pos / kPage + 1;
+    if (np <= job.keeps(u.slot, kvh, np) || units.keeps_all(seg) || item * kScorePages >= np) return;
+    size_t bounds_at[kScorePages];  // each page's row of the bounds (pages past the context repeat the last one)
+#pragma unroll
+    for (int p = 0; p < kScorePages; ++p)
+      bounds_at[p] = (static_cast<size_t>(job.pages0[std::min(item * kScorePages + p, np - 1)]) * job.hkv + kvh) * D;
+    esimd::simd<float, 16> best(-INFINITY);
+#pragma unroll 1
+    for (int r = 0; r < u.rows; r += RB) {
+      esimd::simd<float, RB * G * 16> score(0.f);  // [4 rows x 16 heads][16 pages]
+#pragma unroll 1
+      for (int chunk = 0; chunk < D / 16; ++chunk) {
+        esimd::simd<bf16, 256> mx, mn;  // [16 pages][16 dims]
+#pragma unroll
+        for (int p = 0; p < kScorePages; ++p) {
+          mx.template select<16, 1>(p * 16) = esimd::block_load<bf16, 16>(job.kmax + bounds_at[p] + chunk * 16);
+          mn.template select<16, 1>(p * 16) = esimd::block_load<bf16, 16>(job.kmin + bounds_at[p] + chunk * 16);
+        }
+        mx = seg_k_operand(mx);
+        mn = seg_k_operand(mn);
+#pragma unroll
+        for (int j = 0; j < 2 * RB; ++j) {  // 8 heads of one row (a row past the block's last repeats it)
+          const int row = u.row0 + std::min(r + j / 2, u.rows - 1);
+          const bf16 *qp = job.q + (static_cast<size_t>(row) * job.hq + kvh * G + (j & 1) * 8) * D + chunk * 16;
+          esimd::simd<bf16, 128> qb;
+#pragma unroll
+          for (int h = 0; h < 8; ++h) qb.template select<16, 1>(h * 16) = esimd::block_load<bf16, 16>(qp + h * D);
+          const esimd::simd<float, 128> qf = qb;
+          const esimd::simd<float, 128> half = qf * 0.5f, quarter = esimd::abs(qf) * 0.25f;
+          const esimd::simd<bf16, 128> w_max = half + quarter, w_min = half - quarter;
+          esimd::simd<float, 128> acc = score.template select<128, 1>(j * 128);
+          acc = xmx::dpas<8, 8, float, float, bf16, bf16>(acc, mx, w_max);
+          acc = xmx::dpas<8, 8, float, float, bf16, bf16>(acc, mn, w_min);
+          score.template select<128, 1>(j * 128) = acc;
+        }
+      }
+#pragma unroll
+      for (int h = 0; h < RB * G; ++h) best = esimd::max<float, 16>(best, score.template select<16, 1>(h * 16));
+    }
+    esimd::block_store<uint32_t, 16>(job.keys + (static_cast<size_t>(seg) * job.hkv + kvh) * job.key_stride + item * kScorePages, order_keys(best));
+  });
+}
+
 // The score launch in the row block of the call's widest unit.
 template <class Units>
 sycl::event score_pages_for(sycl::queue &q, const ScoreJob &job, const Units &units, int grp, int widest_unit_rows) {
@@ -192,7 +257,7 @@ sycl::event score_pages_for(sycl::queue &q, const ScoreJob &job, const Units &un
 }
 
 // The selection of every (unit, kv head) from its pages' score keys: one work-group each. The first kGqaSelSink pages,
-// the last kGqaSelLocal up to the unit's last row, and the best of the rest (topk_wg: exact, ties to the lower page),
+// the last job.recent up to the unit's last row, and the best of the rest (topk_wg: exact, ties to the lower page),
 // ascending; a unit whose context is the budget or fewer pages, or that the layout marks so, keeps them all (count 0:
 // the attention's dense walk).
 template <class Units>
@@ -209,18 +274,18 @@ sycl::event select_pages(sycl::queue &q, const ScoreJob &job, const Units &units
       const int np = u.last_pos / kPage + 1;
       int32_t *out = sel + static_cast<size_t>(g) * kGqaSelMax;
       int32_t *on = sel_n + g;
-      const int budget = job.pages_of(u.slot, g % hkv);
+      const int budget = job.keeps(u.slot, g % hkv, np), recent = job.recent;
       if (np <= common || np <= budget || units.keeps_all(g / hkv)) {  // every page: the dense walk
         if (li == 0) *on = 0;
         return;
       }
-      const int mid = np - kGqaSelSink - kGqaSelLocal, K = budget - kGqaSelSink - kGqaSelLocal;
+      const int mid = np - kGqaSelSink - recent, K = budget - kGqaSelSink - recent;
       const uint32_t *kr = keys + static_cast<size_t>(g) * key_stride + kGqaSelSink;
       topk::SelSlm m{&hist[0], &shw[0]};
       topk::topk_wg(
           it, m, mid, [](int) { return true; }, [&](int i) { return kr[i]; }, [&](int i) { return kGqaSelSink + i; }, K, out + kGqaSelSink, on);
       for (int i = li; i < kGqaSelSink; i += topk::kSelItems) out[i] = i;
-      for (int i = li; i < kGqaSelLocal; i += topk::kSelItems) out[kGqaSelSink + K + i] = np - kGqaSelLocal + i;
+      for (int i = li; i < recent; i += topk::kSelItems) out[kGqaSelSink + K + i] = np - recent + i;
       sycl::group_barrier(it.get_group());
       if (li == 0) *on = budget;
     });
@@ -232,11 +297,11 @@ void check_budget(int budget, const char *who) {
 }
 }  // namespace
 
-size_t gqa_page_bound_bytes(const GqaShape &s) { return static_cast<size_t>(s.hkv()) * kD * 2 * 2; }
+size_t gqa_page_bound_bytes(const GqaShape &s) { return static_cast<size_t>(s.hkv()) * s.head_dim * 2 * 2; }
 
-float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax) {
+float gqa_page_score_ref(const float *q, const float *kmin, const float *kmax, int dim) {
   float acc = 0.f;
-  for (int d = 0; d < kD; ++d) {  // the device's operands: w rounded to bf16 (its DPAS sums in another fp32 order)
+  for (int d = 0; d < dim; ++d) {  // the device's operands: w rounded to bf16 (its DPAS sums in another fp32 order)
     const bool negative = q[d] < 0.f;
     const float w_max = static_cast<float>(bf16(q[d] * (negative ? kScoreLo : kScoreHi)));
     const float w_min = static_cast<float>(bf16(q[d] * (negative ? kScoreHi : kScoreLo)));
@@ -264,13 +329,13 @@ sycl::event gqa_bounds_page(sycl::queue &q, const GqaShape &s, const GqaCache *c
     if ((page + 1) * kPage > c.max_tokens) throw std::invalid_argument("gqa_bounds_page: the page is past the cache");
     b.k[l] = c.k, b.ks[l] = c.ks, b.pages[l] = c.pages + static_cast<size_t>(slot) * c.slot_pages, b.kmin[l] = c.kmin, b.kmax[l] = c.kmax;
   }
-  const int hkv = s.hkv();
+  const int hkv = s.hkv(), dim = s.head_dim;
   const bool i8 = qsa_kv_scaled(s.kv);
-  return q.parallel_for<GqaBoundsK>(sycl::nd_range<1>(static_cast<size_t>(n_caches) * hkv * kD, kD), [=](sycl::nd_item<1> it) {
+  return q.parallel_for<GqaBoundsK>(sycl::nd_range<1>(static_cast<size_t>(n_caches) * hkv * dim, dim), [=](sycl::nd_item<1> it) {
     const int g = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
     const int kvh = g % hkv, l = g / hkv;
     const size_t phys = static_cast<size_t>(b.pages[l][page]) * hkv + kvh;
-    page_bounds(d, b.k[l], b.ks[l], i8, phys * kPage, kPage, b.kmin[l] + phys * kD, b.kmax[l] + phys * kD);
+    page_bounds(d, dim, b.k[l], b.ks[l], i8, phys * kPage, kPage, b.kmin[l] + phys * dim, b.kmax[l] + phys * dim);
   });
 }
 
@@ -295,36 +360,37 @@ sycl::event gqa_bounds_pages(sycl::queue &q, const GqaShape &s, const GqaCache *
       if ((pages[i] + 1) * kPage > c.max_tokens) throw std::invalid_argument("gqa_bounds_page: the page is past the cache");
     b.k[l] = c.k, b.ks[l] = c.ks, b.pages[l] = c.pages, b.slot_pages[l] = c.slot_pages, b.kmin[l] = c.kmin, b.kmax[l] = c.kmax;
   }
-  const int hkv = s.hkv();
+  const int hkv = s.hkv(), dim = s.head_dim;
   const bool i8 = qsa_kv_scaled(s.kv);
-  return q.parallel_for<GqaBoundsManyK>(sycl::nd_range<1>(static_cast<size_t>(n) * n_caches * hkv * kD, kD), [=](sycl::nd_item<1> it) {
+  return q.parallel_for<GqaBoundsManyK>(sycl::nd_range<1>(static_cast<size_t>(n) * n_caches * hkv * dim, dim), [=](sycl::nd_item<1> it) {
     const int g = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
     const int kvh = g % hkv, l = (g / hkv) % n_caches, i = g / (hkv * n_caches);
     const size_t phys = static_cast<size_t>(b.pages[l][static_cast<size_t>(b.slot[i]) * b.slot_pages[l] + b.page[i]]) * hkv + kvh;
-    page_bounds(d, b.k[l], b.ks[l], i8, phys * kPage, kPage, b.kmin[l] + phys * kD, b.kmax[l] + phys * kD);
+    page_bounds(d, dim, b.k[l], b.ks[l], i8, phys * kPage, kPage, b.kmin[l] + phys * dim, b.kmax[l] + phys * dim);
   });
 }
 
 sycl::event gqa_bounds_range(sycl::queue &q, const GqaShape &s, const GqaCache &c, int pos0, int m) {
   if (!c.kmin || !c.kmax) throw std::invalid_argument("gqa_bounds_range: the cache has no bounds");
   if (m < 1 || pos0 < 0) throw std::invalid_argument("gqa_bounds_range: rows / position");
-  const int hkv = s.hkv(), p_lo = pos0 / kPage, p_hi = (pos0 + m - 1) / kPage, end = pos0 + m;
+  const int hkv = s.hkv(), dim = s.head_dim, p_lo = pos0 / kPage, p_hi = (pos0 + m - 1) / kPage, end = pos0 + m;
   const bool i8 = qsa_kv_scaled(s.kv);
   const uint8_t *kp = c.k;
   const float *ksp = c.ks;
   const int32_t *pages = c.pages;  // one sequence's table
   bf16 *kmin = c.kmin, *kmax = c.kmax;
-  return q.parallel_for<GqaBoundsRangeK>(sycl::nd_range<1>(static_cast<size_t>(p_hi - p_lo + 1) * hkv * kD, kD), [=](sycl::nd_item<1> it) {
+  return q.parallel_for<GqaBoundsRangeK>(sycl::nd_range<1>(static_cast<size_t>(p_hi - p_lo + 1) * hkv * dim, dim), [=](sycl::nd_item<1> it) {
     const int g = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
     const int kvh = g % hkv, page = p_lo + g / hkv;
     const int n = std::min(kPage, end - page * kPage);
     const size_t phys = static_cast<size_t>(pages[page]) * hkv + kvh;
-    page_bounds(d, kp, ksp, i8, phys * kPage, n, kmin + phys * kD, kmax + phys * kD);
+    page_bounds(d, dim, kp, ksp, i8, phys * kPage, n, kmin + phys * dim, kmax + phys * dim);
   });
 }
 
 sycl::event gqa_select(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows, const bf16 *qb,
                        int budget, int pos_bound, const GqaScratch &sc, const int32_t *slot_heads) {
+  if (s.head_dim != kD) throw std::invalid_argument("gqa_select: decode selection is built for head_dim 256");
   if (!c.kmin || !c.kmax || !sc.sel_key || !sc.sel || !sc.sel_n) throw std::invalid_argument("gqa_select: bounds and selection scratch needed");
   check_budget(budget, "gqa_select");
   const int maxp = (pos_bound + kPage - 1) / kPage;
@@ -360,11 +426,19 @@ sycl::event gqa_select_rows(sycl::queue &q, const GqaShape &s, int m, int pos0, 
   if (c.slot_pages) throw std::invalid_argument("gqa_select_rows: one slot (page table without slot stride)");
   check_budget(budget, "gqa_select_rows");
   if (m < 1 || pos0 < 0 || block_rows < 1) throw std::invalid_argument("gqa_select_rows: rows / position / block rows");
-  const BlockUnits units{pos0, block_rows, m, select.dense_last_block};
+  const BlockUnits units{pos0, block_rows, m, select.dense_last_block, select.dense_from};
   const int maxp = (pos0 + m + kPage - 1) / kPage;
+  if (select.num < 0 || select.den < 1 || select.num > select.den || select.den > kGqaSelMax) throw std::invalid_argument("gqa_select_rows: a budget grows by 0 .. 1 of the pages");
+  if (select.recent < kGqaSelLocal || select.recent > kGqaSelMax / 2) throw std::invalid_argument("gqa_select_rows: recent pages out of range");
   if (units.count() > sets.blocks || maxp > sets.key_stride) throw std::invalid_argument("gqa_select_rows: the call's row blocks or context pass the page-set scratch");
   const ScoreJob job{.kmin = c.kmin, .kmax = c.kmax, .pages0 = c.pages, .slot_pages = 0, .q = qb, .hkv = s.hkv(), .hq = s.hq(), .budget = budget,
-                     .slot_heads = nullptr, .max_pages = maxp, .keys = sets.keys, .key_stride = sets.key_stride, .sel = sets.pages, .sel_n = sets.counts};
+                     .slot_heads = nullptr, .max_pages = maxp, .keys = sets.keys, .key_stride = sets.key_stride, .sel = sets.pages, .sel_n = sets.counts,
+                     .num = select.num, .den = select.den, .recent = select.recent};
+  if (s.head_dim == 128) {  // arch muse_glimmer
+    if (s.grp() != 16 || block_rows != kGqaMuseSelRows) throw std::invalid_argument("gqa_select_rows: head_dim 128 is built for 16 q heads per kv head in blocks of 8 rows");
+    score_pages_muse(q, job, units);
+    return select_pages(q, job, units);
+  }
   score_pages_for(q, job, units, s.grp(), block_rows);
   return select_pages(q, job, units);
 }

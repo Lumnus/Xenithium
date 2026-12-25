@@ -73,6 +73,31 @@ The server accepts top-level `enable_thinking` and `thinking.type` as well as
 the answer to the user at once. With tools the prompt already holds an empty message to itself, so the
 model goes straight to a tool call, a commentary or the answer.
 
+## Page-selected prefill (opt-in)
+
+`XEN_PREFILL_SELECT=1024` makes the 13 full-attention layers read a long prompt selectively. A block of 8 rows keeps
+the first page (64 tokens), the last 512 pages in full (32K tokens, `XEN_PREFILL_SELECT_RECENT`) and the best-scoring
+older pages, up to 1,024 pages or a third of the context's, whichever is more (`XEN_PREFILL_SELECT_GROW`). The sliding layers
+read their window as before, and generated tokens still attend to every page. Selection starts past 97K tokens; a shorter
+prompt is read exactly as without the setting. It needs the int8 KV and `XEN_PREFILL_ATTN=auto`, and its key bounds take 8 more bytes
+of KV per token, full layer and card.
+
+It is off by default because it changes the answers. Next-token loss against a full read, over 512 tokens
+each of 16 documents behind 299K tokens of context (tested downstream, 95 % intervals over the documents):
+
+| How the text was read | Loss |
+|---|---:|
+| Older text in full, the documents: a third of the pages, no recent window | +0.014 [0.008, 0.022] |
+| The same with the last 16K tokens in full | +0.008 [0.001, 0.015] |
+| The same with the last 32K tokens in full (the default window) | +0.004 [-0.003, 0.011] |
+| Everything past 102K at a third of the pages, no window; the documents in full | +0.058 [0.045, 0.072] |
+
+The last line is the cost that matters for a whole prompt: every call past the budget stores keys and values that were
+computed on selected pages, and later text reads those. With the default window that cost was not visible on one prompt of
+334K tokens of source code and documentation, read whole at the defaults with every token scored: each band past 97K was
+within 0.0005 of the full read, with every interval across 0 (at most +-0.0017). Other kinds of text, and recall of single facts with the
+window, were not measured. Leave the setting off where answers depend on fine detail deep in a long prompt.
+
 ## Images
 
 An image over `XEN_VISION_MAX_PIXELS` is scaled down to fit it. Images are encoded in parts between the

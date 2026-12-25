@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -102,7 +103,9 @@ struct Options {
   std::string gdn_w4 = "int8";  // qwen38
   int w4_items = 1024;  // qwen35
   int attn_select = 0;  // qwen35
-  int prefill_select = 0;  // qwen35: page-selected prefill attention, pages; 0 = dense
+  int prefill_select = 0;  // qwen35, muse_glimmer: page-selected prefill attention, pages; 0 = dense
+  std::string prefill_select_grow = "1/3";  // muse_glimmer: the share of the pages prefill_select grows to; 0 = fixed
+  int prefill_select_recent = 512;  // muse_glimmer: the last pages before a row it always reads
   std::string select_heads = "auto";  // qwen35: auto = each sequence measures its heads' page counts (--attn-select) | same
   std::string decode_attn = "auto";  // qwen35: auto | exact | fast | int8 | int8-fast; auto = int8-fast on the int8 KV with dense attention, else exact
   std::string decode_w4 = "exact";  // qwen35: exact | a8: the decode int4 GEMMs on int8 activations; opt-in
@@ -230,6 +233,19 @@ struct Options {
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)
+// --prefill-select-grow: "A/B" with 0 < A <= B <= 4096 -> {A, B}; "0" -> {0, 1}. False on any other text.
+inline bool parse_page_share(std::string_view s, int &num, int &den) {
+  if (s == "0") return num = 0, den = 1, true;
+  const size_t cut = s.find('/');
+  if (cut == std::string_view::npos) return false;
+  int a = 0, b = 0;
+  const auto whole = [](std::string_view t, int &v) {
+    const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
+    return ec == std::errc() && end == t.data() + t.size();
+  };
+  if (!whole(s.substr(0, cut), a) || !whole(s.substr(cut + 1), b) || a < 1 || b < a || b > 4096) return false;
+  return num = a, den = b, true;
+}
 inline bool parse_draft_depths(const std::string &s, std::vector<int> &out) {
   out.clear();
   if (s.empty()) return true;

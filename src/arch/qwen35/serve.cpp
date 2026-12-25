@@ -241,6 +241,11 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.attn_select = o.attn_select;
   if (o.attn_select > 0 && !flint && o.select_heads == "auto") mo.select_self = kSelectSelfSteps;
   mo.prefill_select = o.prefill_select;
+  if (o.prefill_select > 0 && arch_id == "muse_glimmer") {
+    if (!serve::parse_page_share(o.prefill_select_grow, mo.prefill_select_num, mo.prefill_select_den))
+      throw std::invalid_argument("--prefill-select-grow " + o.prefill_select_grow + ": a share A/B of the pages, or 0");
+    mo.prefill_select_recent = o.prefill_select_recent;
+  }
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError(backend_rule(BackendRule::drafter_not_block),
                                "--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
@@ -331,7 +336,8 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
     kvb += arch->budget(ck, p8d).kv_bytes_per_token - arch->budget(ck, p8).kv_bytes_per_token;
   }
   const bool page_bounds = o.attn_select > 0 || o.prefill_select > 0;
-  if (page_bounds) kvb += 32.0 * c.full_layers() * half;  // the pages' key bounds
+  if (page_bounds && muse) kvb += 8.0 * static_cast<double>(std::ranges::count(c.sliding, false)) * half;  // the pages' key bounds (its rings keep none)
+  else if (page_bounds) kvb += 32.0 * c.full_layers() * half;
   // the weights as the load reads them: the dense store's plan sized from the checkpoint's tensors (each card its own:
   // they follow its MLP columns), and arch flint's MoE blobs (every routed expert resident)
   const ModelOptions mo = model_options(o, cfg, c, arch_id);
@@ -457,6 +463,14 @@ memory::Demand demand(const serve::Options &opt, const model::ModelConfig &cfg, 
   } catch (const std::exception &e) {  // a checkpoint or drafter directory the load would refuse too
     throw serve::OptionError(settings::engine_rule(settings::EngineRule::unreadable_checkpoint), e.what());
   }
+}
+
+// The start log's words for how the budget of a page-selected prefill grows (arch muse_glimmer).
+std::string select_growth(const ModelOptions &o) {
+  std::string t;
+  if (o.prefill_select_num > 0) t += ", growing to " + std::to_string(o.prefill_select_num) + "/" + std::to_string(o.prefill_select_den) + " of its pages";
+  if (o.prefill_select_recent > kernels::kGqaSelLocal) t += ", the last " + std::to_string(o.prefill_select_recent) + " pages always read";
+  return t;
 }
 
 class Backend final : public serve::Backend {
@@ -607,8 +621,8 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: page-selected decode attention: %d pages (%d tokens) per sequence and kv head past that context%s\n", o_.attn_select, o_.attn_select * 64,
                    m.options().select_self > 0 ? "; each sequence measures its heads' counts on its first selected steps" : "");
     if (o_.prefill_select > 0)
-      std::fprintf(stderr, "server: page-selected prefill attention: %d pages (%d tokens) per attention row block and kv head past that context; the prompt's KV "
-                           "past it is built on the selection\n", o_.prefill_select, o_.prefill_select * 64);
+      std::fprintf(stderr, "server: page-selected prefill attention: %d pages (%d tokens) per attention row block and kv head past that context%s; the prompt's KV "
+                           "past it is built on the selection\n", o_.prefill_select, o_.prefill_select * 64, select_growth(m.options()).c_str());
     std::fprintf(stderr, "server: KV %s: %lld tokens (%s); one request up to %lld tokens (max_model_len); VRAM free %.2f GiB before the KV, %.2f after the load\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), gib_per_card().c_str(),
                  static_cast<long long>(m.capacity()), m.vram_free_before_kv(), serve::vram_free_gib(*loader_, *fab_));
