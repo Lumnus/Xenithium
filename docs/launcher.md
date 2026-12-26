@@ -249,7 +249,8 @@ profile: b70 derived, from the card: 32 Xe cores, 2,048 thread slots at 128 GRF,
 A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`
 (a per-card `XEN_EMU_CARD` such as `off,b60` makes one of two B70s);
 an emulated or profile card larger than the cards shows the server's refusal instead ("Cards: detection and
-emulation" in `docs/server-env.md`).
+emulation" in `docs/server-env.md`). A kernel whose launch shape depends on the card reads this profile instead of a
+constant sized for one card; `skills/launch-profiles/SKILL.md` walks through it.
 
 The launch writes `build/launch/launch.env` and runs `SERVE_ENV=build/launch/launch.env
 scripts/start-server.sh` in its own session, output to `build/launch/server.log`. The script's own
